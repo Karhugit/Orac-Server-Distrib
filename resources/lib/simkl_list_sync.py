@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime
 from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGWARNING, LOGDEBUG
 from resources.lib.trakt_list_sync import run_list_sync
+from resources.lib.db_init import ensure_lists_media_type_column
 from resources.lib.config_handler import get_config_value
 from resources.lib.simkl_api import (
     get_simkl_params,
@@ -19,6 +20,18 @@ from resources.lib.simkl_api import (
 )
 from resources.lib.simkl_lists import SIMKL_GENERIC_LISTS
 from resources.lib.version import __version__
+
+
+def normalize_simkl_media_type(raw_media_type):
+    """Normalizes Simkl custom list media_type to internal values ('movie', 'show', 'anime') or None."""
+    mt = str(raw_media_type or "").lower()
+    if mt in ("movies", "movie"):
+        return "movie"
+    if mt in ("tv", "show", "shows"):
+        return "show"
+    if mt == "anime":
+        return "anime"
+    return None
 
 
 def get_local_list_updated_at(db_path, list_id):
@@ -149,9 +162,11 @@ async def simkl_list_sync_task(config_db_path, lists_db_path, trakt_handler, tmd
         from resources.lib.simkl_api import ensure_valid_simkl_token, get_effective_simkl_client_id
         client_id = get_effective_simkl_client_id(config_db_path)
 
-        # Check existing list library settings
+        # Ensure schema migration & check existing list library settings
         lists_library_settings = {}
         with db_connect(lists_db_path) as conn:
+            ensure_lists_media_type_column(conn)
+            conn.commit()
             cursor = conn.cursor()
             cursor.execute("SELECT list_id, add_to_library FROM lists")
             for row in cursor.fetchall():
@@ -175,6 +190,16 @@ async def simkl_list_sync_task(config_db_path, lists_db_path, trakt_handler, tmd
                 )
                 conn.commit()
                 should_sync_wl = 1
+        else:
+            # Repair legacy rows where simkl:watchlist had owned_by_user = 0
+            with db_connect(lists_db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "UPDATE lists SET owned_by_user = 1 WHERE list_id = ? AND (owned_by_user IS NULL OR owned_by_user != 1)",
+                    (watchlist_id,)
+                )
+                if cursor.rowcount > 0:
+                    conn.commit()
 
         if should_sync_wl == 1:
             last_checked = get_local_list_updated_at(lists_db_path, watchlist_id)
@@ -212,6 +237,7 @@ async def simkl_list_sync_task(config_db_path, lists_db_path, trakt_handler, tmd
                         "item_count": counts,
                         "user": {"ids": {"slug": username}},
                         "source": "simkl",
+                        "owned_by_user": True,
                         "list_id": watchlist_id
                     }
 
@@ -333,6 +359,18 @@ async def simkl_list_sync_task(config_db_path, lists_db_path, trakt_handler, tmd
                         if not simkl_list_id:
                             continue
 
+                        raw_media_type = clist.get("media_type")
+                        norm_media_type = normalize_simkl_media_type(raw_media_type)
+                        if raw_media_type and norm_media_type is None:
+                            log(f"[Orac] Skipping unsupported Simkl custom list '{clist.get('name')}' (media_type={raw_media_type})", level=LOGDEBUG)
+                            continue
+
+                        list_type = str(clist.get("type") or "regular").lower()
+                        role = str(clist.get("role") or "owner").lower()
+                        is_writable = (list_type != "auto") and (role in ("owner", "collaborator"))
+                        owned_int = 1 if is_writable else 0
+                        list_owner = (clist.get("user") or {}).get("name") or simkl_username
+
                         db_list_id = f"simkl:custom:{simkl_list_id}"
                         active_simkl_custom_ids.add(db_list_id)
 
@@ -343,47 +381,52 @@ async def simkl_list_sync_task(config_db_path, lists_db_path, trakt_handler, tmd
                             description = raw_desc.get("full") or raw_desc.get("short") or ""
                         else:
                             description = str(raw_desc or "")
-                        counts = clist.get("counts", {})
-                        total_items = counts.get("items", 0)
+                        counts = clist.get("counts", {}) or {}
+                        total_items = int(counts.get("items", 0) or 0)
+                        count_m = total_items if norm_media_type == "movie" else 0
+                        count_s = total_items if norm_media_type in ("show", "anime") else 0
                         updated_at = clist.get("updated_at") or datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
                         is_in_library = lists_library_settings.get(db_list_id, None)
 
-                        # Default new user personal lists to add_to_library = 1
+                        # Default new writable personal/collaborated lists to add_to_library = 1; auto/followed to 0
                         if is_in_library is None:
+                            default_in_library = 1 if is_writable else 0
                             with db_connect(lists_db_path) as conn:
                                 cursor = conn.cursor()
                                 cursor.execute("""
-                                    INSERT OR IGNORE INTO lists (list_id, source, user, owned_by_user, slug, name, description, last_checked, item_count_movies, item_count_shows, add_to_library)
-                                    VALUES (?, 'simkl', ?, 1, ?, ?, ?, '1970-01-01T00:00:00.000Z', 0, 0, 1)
-                                """, (db_list_id, simkl_username, slug, name, description))
+                                    INSERT OR IGNORE INTO lists (list_id, source, user, owned_by_user, slug, name, description, last_checked, item_count_movies, item_count_shows, add_to_library, media_type)
+                                    VALUES (?, 'simkl', ?, ?, ?, ?, ?, '1970-01-01T00:00:00.000Z', ?, ?, ?, ?)
+                                """, (db_list_id, list_owner, owned_int, slug, name, description, count_m, count_s, default_in_library, norm_media_type))
                                 conn.commit()
-                            is_in_library = 1
+                            is_in_library = default_in_library
 
                         if is_in_library == 1:
                             last_checked = get_local_list_updated_at(lists_db_path, db_list_id)
                             # Only re-fetch items if list has changed or never checked
                             if not last_checked or last_checked == "1970-01-01T00:00:00.000Z" or updated_at > last_checked:
                                 list_data = fetch_simkl_custom_list_items(config_db_path, simkl_list_id, limit=500, tmdb_handler=tmdb_handler)
-                                if list_data and "items" in list_data:
+                                if list_data and not list_data.get("error") and "items" in list_data:
                                     items = list_data["items"]
                                     item_counts = list_data["counts"]
+                                    resolved_mt = norm_media_type or normalize_simkl_media_type((list_data.get("meta") or {}).get("media_type"))
                                     list_meta = {
                                         "ids": {"slug": slug, "simkl": simkl_list_id},
                                         "name": name,
                                         "description": description,
                                         "updated_at": updated_at,
                                         "item_count": item_counts,
-                                        "user": {"ids": {"slug": simkl_username}},
+                                        "user": {"ids": {"slug": list_owner}},
                                         "source": "simkl",
-                                        "owned_by_user": True,
+                                        "owned_by_user": is_writable,
+                                        "media_type": resolved_mt,
                                         "list_id": db_list_id
                                     }
 
                                     log(f"[Orac] **SYNC** Updating Simkl custom list '{name}' ({len(items)} items)", level=LOGINFO)
                                     await run_list_sync(
                                         lists_db_path,
-                                        simkl_username,
+                                        list_owner,
                                         items,
                                         slug,
                                         movies_static_db_path,
@@ -397,10 +440,14 @@ async def simkl_list_sync_task(config_db_path, lists_db_path, trakt_handler, tmd
                                     )
                                     log(f"[Orac] **SYNC** Updated Simkl custom list '{name}'", level=LOGINFO)
                             else:
-                                # Metadata update only
+                                # Metadata update only (also backfills media_type and owned_by_user)
                                 with db_connect(lists_db_path) as conn:
                                     cursor = conn.cursor()
-                                    cursor.execute("UPDATE lists SET name = ?, description = ? WHERE list_id = ?", (name, description, db_list_id))
+                                    cursor.execute("""
+                                        UPDATE lists
+                                        SET name = ?, description = ?, slug = ?, user = ?, media_type = ?, owned_by_user = ?
+                                        WHERE list_id = ?
+                                    """, (name, description, slug, list_owner, norm_media_type, owned_int, db_list_id))
                                     conn.commit()
                         else:
                             # Not in library: update metadata and remove cached items
@@ -408,13 +455,19 @@ async def simkl_list_sync_task(config_db_path, lists_db_path, trakt_handler, tmd
                             with db_connect(lists_db_path) as conn:
                                 cursor = conn.cursor()
                                 cursor.execute("""
-                                    INSERT INTO lists (list_id, source, user, owned_by_user, slug, name, description, last_checked, item_count_movies, item_count_shows, add_to_library)
-                                    VALUES (?, 'simkl', ?, 1, ?, ?, ?, ?, 0, 0, 0)
+                                    INSERT INTO lists (list_id, source, user, owned_by_user, slug, name, description, last_checked, item_count_movies, item_count_shows, add_to_library, media_type)
+                                    VALUES (?, 'simkl', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                                     ON CONFLICT(list_id) DO UPDATE SET
+                                        user = excluded.user,
+                                        owned_by_user = excluded.owned_by_user,
+                                        slug = excluded.slug,
                                         name = excluded.name,
                                         description = excluded.description,
-                                        last_checked = excluded.last_checked
-                                """, (db_list_id, simkl_username, slug, name, description, updated_at))
+                                        last_checked = excluded.last_checked,
+                                        item_count_movies = excluded.item_count_movies,
+                                        item_count_shows = excluded.item_count_shows,
+                                        media_type = excluded.media_type
+                                """, (db_list_id, list_owner, owned_int, slug, name, description, updated_at, count_m, count_s, norm_media_type))
                                 conn.commit()
 
                     # Clean up local custom lists that were deleted remotely on Simkl

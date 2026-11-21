@@ -8,11 +8,13 @@ Includes temporary debug logging for outgoing calls and responses.
 
 import os
 import time
+import threading
 import requests
 from resources.lib.version import __version__
 from resources.lib.log_utils import log, LOGINFO, LOGERROR, LOGWARNING
 
 SIMKL_APP_NAME = "orac-server"
+_SIMKL_WRITE_LOCK = threading.Lock()
 
 # Default AUTH V2 Client ID (registered under TV, devices & command line)
 DEFAULT_SIMKL_CLIENT_ID = "57ab588efc99ea43687f8635dc7b883a8d45d624dc141970fddf503efa6f88c7"
@@ -260,10 +262,14 @@ def fetch_simkl_user_custom_lists(config_db_path: str) -> dict:
     all_lists = []
     page = 1
     limit = 50
+    refreshed_token = False
 
     while True:
         url = f"https://api.simkl.com/lists/user/{user_id}"
-        params = get_simkl_params(client_id, {"page": page, "limit": limit})
+        params = get_simkl_params(
+            client_id,
+            {"page": page, "limit": limit, "followed": "true", "collaborants": "true"}
+        )
         try:
             resp = simkl_get(url, params=params, headers=headers, timeout=15)
             if resp.status_code == 200:
@@ -280,6 +286,14 @@ def fetch_simkl_user_custom_lists(config_db_path: str) -> dict:
                 if page >= total_pages or not lists_page:
                     break
                 page += 1
+            elif resp.status_code == 401 and not refreshed_token:
+                new_token = refresh_simkl_token(config_db_path)
+                if new_token:
+                    headers = get_simkl_headers(token=new_token, client_id=client_id)
+                    refreshed_token = True
+                    continue
+                log(f"[Simkl API] Unauthorized fetching user custom lists (HTTP 401): {resp.text[:200]}", level=LOGWARNING)
+                break
             else:
                 log(f"[Simkl API] Error fetching user custom lists (HTTP {resp.status_code}): {resp.text[:200]}", level=LOGWARNING)
                 break
@@ -410,11 +424,204 @@ def fetch_simkl_custom_list_items(config_db_path: str, list_id: int | str, limit
     }
 
 
+def _build_simkl_list_item_payload(tmdb_id: int, media_type: str, list_media_type: str = None, imdb_id: str = None) -> dict:
+    """Builds a Simkl /lists/{id}/items request body with the appropriate media bucket."""
+    list_mt = str(list_media_type or "").lower()
+    mt = str(media_type or "").lower()
+    if list_mt == "anime":
+        bucket_key = "anime"
+    elif mt in ("movie", "movies"):
+        bucket_key = "movies"
+    else:
+        bucket_key = "shows"
+
+    ids = {"tmdb": int(tmdb_id)}
+    imdb_str = str(imdb_id).strip() if imdb_id is not None else ""
+    if imdb_str and imdb_str.lower() not in ("none", "null", "0"):
+        ids["imdb"] = imdb_str
+
+    return {bucket_key: [{"ids": ids}]}
+
+
+def _parse_simkl_json(resp) -> dict:
+    """Safely parses a Simkl HTTP response body into a dict."""
+    try:
+        raw_text = getattr(resp, "text", "") or ""
+        if raw_text:
+            parsed = resp.json()
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        pass
+    try:
+        parsed = resp.json()
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    return {}
+
+
+def _post_simkl_custom_list_write(
+    config_db_path: str,
+    url: str,
+    payload: dict,
+    action_label: str,
+    expect_add: bool = True,
+) -> dict:
+    """
+    Executes a serialized POST request to a Simkl Custom List write endpoint
+    (/lists/{id}/items or /lists/{id}/items/remove), handling 401 refresh and
+    400 rate_limit retries.
+    """
+    token = ensure_valid_simkl_token(config_db_path)
+    client_id = get_effective_simkl_client_id(config_db_path)
+    if not token or not client_id:
+        log(f"[Simkl API] Missing Simkl credentials to {action_label}.", level=LOGWARNING)
+        return {"success": False, "retryable": False, "error": "missing_credentials", "data": None}
+
+    params = get_simkl_params(client_id)
+    headers = get_simkl_headers(token=token, client_id=client_id)
+    refreshed_token = False
+    rate_limit_retried = False
+
+    with _SIMKL_WRITE_LOCK:
+        while True:
+            try:
+                resp = simkl_post(url, params=params, headers=headers, json=payload, timeout=15)
+                data = _parse_simkl_json(resp)
+
+                if resp.status_code in (200, 201):
+                    if expect_add:
+                        added = data.get("added", 0) or 0
+                        updated = data.get("updated", 0) or 0
+                        existing = data.get("existing", 0) or 0
+                        wrong_type = data.get("wrong_type") or []
+                        not_found = data.get("not_found") or []
+                        if added > 0 or updated > 0 or existing > 0:
+                            log(
+                                f"[Simkl API] {action_label} succeeded (added={added}, updated={updated}, existing={existing})",
+                                level=LOGINFO,
+                            )
+                            return {"success": True, "retryable": False, "error": None, "data": data}
+                        if wrong_type:
+                            log(f"[Simkl API] {action_label} rejected (wrong_type): {wrong_type}", level=LOGWARNING)
+                            return {"success": False, "retryable": False, "error": "wrong_type", "data": data}
+                        if not_found:
+                            log(f"[Simkl API] {action_label} item not found on Simkl: {not_found}", level=LOGWARNING)
+                            return {"success": False, "retryable": False, "error": "not_found", "data": data}
+                    else:
+                        deleted = data.get("deleted", 0) or 0
+                        not_found = data.get("not_found") or []
+                        log(
+                            f"[Simkl API] {action_label} completed (deleted={deleted}, not_found={len(not_found)})",
+                            level=LOGINFO,
+                        )
+                    return {"success": True, "retryable": False, "error": None, "data": data}
+
+                if resp.status_code == 401:
+                    err_code = data.get("error") or "unauthorized"
+                    if not refreshed_token:
+                        log("[Simkl API] Custom list write received HTTP 401 — refreshing V2 token...", level=LOGINFO)
+                        new_token = refresh_simkl_token(config_db_path)
+                        if new_token:
+                            headers = get_simkl_headers(token=new_token, client_id=client_id)
+                            refreshed_token = True
+                            continue
+                    log(f"[Simkl API] Failed to {action_label} (HTTP 401 {err_code}): {resp.text[:200]}", level=LOGWARNING)
+                    return {"success": False, "retryable": False, "error": err_code, "data": data or None}
+
+                if resp.status_code == 400:
+                    err_code = data.get("error") or ""
+                    raw_text = getattr(resp, "text", "") or ""
+                    if err_code == "rate_limit" or "rate_limit" in raw_text:
+                        if not rate_limit_retried:
+                            rate_limit_retried = True
+                            log(f"[Simkl API] Rate limit lock active on {action_label}. Waiting 3s before retry...", level=LOGINFO)
+                            time.sleep(3)
+                            continue
+                        return {"success": False, "retryable": True, "error": "rate_limit", "data": data or None}
+                    log(f"[Simkl API] Failed to {action_label} (HTTP 400 {err_code or 'bad_request'}): {raw_text[:200]}", level=LOGWARNING)
+                    return {"success": False, "retryable": False, "error": err_code or "bad_request", "data": data or None}
+
+                if resp.status_code == 403:
+                    err_code = data.get("error") or "forbidden"
+                    if err_code == "premium_only":
+                        log(f"[Simkl API] Cannot {action_label}: Simkl custom list writes require a PRO or VIP account.", level=LOGWARNING)
+                    elif err_code in ("oauth2_token_required", "insufficient_scope"):
+                        log(f"[Simkl API] Cannot {action_label} ({err_code}): Re-authorise Simkl with V2 media:write scope.", level=LOGWARNING)
+                    else:
+                        log(f"[Simkl API] Permission/limit refused on {action_label} (HTTP 403 {err_code}): {resp.text[:200]}", level=LOGWARNING)
+                    return {"success": False, "retryable": False, "error": err_code, "data": data or None}
+
+                if resp.status_code == 404:
+                    log(f"[Simkl API] Custom list not found on Simkl for {action_label} (HTTP 404)", level=LOGWARNING)
+                    return {"success": False, "retryable": False, "error": "list_not_found", "data": data or None}
+
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    log(f"[Simkl API] Transient failure to {action_label} (HTTP {resp.status_code})", level=LOGWARNING)
+                    return {"success": False, "retryable": True, "error": f"http_{resp.status_code}", "data": data or None}
+
+                log(f"[Simkl API] Failed to {action_label} (HTTP {resp.status_code}): {resp.text[:200]}", level=LOGWARNING)
+                return {"success": False, "retryable": False, "error": f"http_{resp.status_code}", "data": data or None}
+            except Exception as e:
+                log(f"[Simkl API] Exception during {action_label}: {e}", level=LOGERROR)
+                return {"success": False, "retryable": True, "error": str(e), "data": None}
+
+
+def add_item_to_simkl_custom_list(
+    config_db_path: str,
+    simkl_list_id: int | str,
+    tmdb_id: int,
+    media_type: str,
+    list_media_type: str = None,
+    imdb_id: str = None,
+) -> dict:
+    """
+    Adds a movie, TV show, or anime to a Simkl V2 custom list via
+    POST https://api.simkl.com/lists/{id}/items.
+    Returns {'success': bool, 'retryable': bool, 'error': str | None, 'data': dict | None}.
+    """
+    url = f"https://api.simkl.com/lists/{simkl_list_id}/items"
+    payload = _build_simkl_list_item_payload(tmdb_id, media_type, list_media_type=list_media_type, imdb_id=imdb_id)
+    return _post_simkl_custom_list_write(
+        config_db_path,
+        url,
+        payload,
+        action_label=f"add {media_type} {tmdb_id} to Simkl list {simkl_list_id}",
+        expect_add=True,
+    )
+
+
+def remove_item_from_simkl_custom_list(
+    config_db_path: str,
+    simkl_list_id: int | str,
+    tmdb_id: int,
+    media_type: str,
+    list_media_type: str = None,
+    imdb_id: str = None,
+) -> dict:
+    """
+    Removes a movie, TV show, or anime from a Simkl V2 custom list via
+    POST https://api.simkl.com/lists/{id}/items/remove.
+    Returns {'success': bool, 'retryable': bool, 'error': str | None, 'data': dict | None}.
+    """
+    url = f"https://api.simkl.com/lists/{simkl_list_id}/items/remove"
+    payload = _build_simkl_list_item_payload(tmdb_id, media_type, list_media_type=list_media_type, imdb_id=imdb_id)
+    return _post_simkl_custom_list_write(
+        config_db_path,
+        url,
+        payload,
+        action_label=f"remove {media_type} {tmdb_id} from Simkl list {simkl_list_id}",
+        expect_add=False,
+    )
+
+
 def add_item_to_simkl_watchlist(config_db_path: str, tmdb_id: int, media_type: str, status: str = "plantowatch") -> bool:
     """
     Adds a movie or TV show to the user's Simkl watchlist (e.g. status='plantowatch')
     via POST https://api.simkl.com/sync/add-to-list.
-    Handles rate-limit locking retries.
+    Handles rate-limit locking and 401 refresh retries.
     """
     token = ensure_valid_simkl_token(config_db_path)
     client_id = get_effective_simkl_client_id(config_db_path)
@@ -432,31 +639,41 @@ def add_item_to_simkl_watchlist(config_db_path: str, tmdb_id: int, media_type: s
         key: [{"ids": {"tmdb": int(tmdb_id)}}]
     }
 
-    for attempt in range(2):
-        try:
-            resp = simkl_post(url, params=params, headers=headers, json=payload, timeout=15)
-            if resp.status_code == 200:
-                log(f"[Simkl API] Successfully added {media_type} {tmdb_id} to Simkl watchlist ({status})", level=LOGINFO)
-                return True
-            elif resp.status_code == 400 and "rate_limit" in resp.text and attempt == 0:
-                log("[Simkl API] Rate limit lock active on add-to-list. Waiting 3s before retry...", level=LOGINFO)
-                time.sleep(3)
-                continue
-            else:
-                log(f"[Simkl API] Failed to add item to Simkl watchlist (HTTP {resp.status_code}): {resp.text}", level=LOGWARNING)
+    refreshed_token = False
+    rate_limit_retried = False
+    with _SIMKL_WRITE_LOCK:
+        while True:
+            try:
+                resp = simkl_post(url, params=params, headers=headers, json=payload, timeout=15)
+                if resp.status_code == 200:
+                    log(f"[Simkl API] Successfully added {media_type} {tmdb_id} to Simkl watchlist ({status})", level=LOGINFO)
+                    return True
+                elif resp.status_code == 401 and not refreshed_token:
+                    new_token = refresh_simkl_token(config_db_path)
+                    if new_token:
+                        headers = get_simkl_headers(token=new_token, client_id=client_id)
+                        refreshed_token = True
+                        continue
+                    log(f"[Simkl API] Unauthorized adding item to Simkl watchlist (HTTP 401): {resp.text}", level=LOGWARNING)
+                    return False
+                elif resp.status_code == 400 and "rate_limit" in resp.text and not rate_limit_retried:
+                    rate_limit_retried = True
+                    log("[Simkl API] Rate limit lock active on add-to-list. Waiting 3s before retry...", level=LOGINFO)
+                    time.sleep(3)
+                    continue
+                else:
+                    log(f"[Simkl API] Failed to add item to Simkl watchlist (HTTP {resp.status_code}): {resp.text}", level=LOGWARNING)
+                    return False
+            except Exception as e:
+                log(f"[Simkl API] Exception adding item to Simkl watchlist: {e}", level=LOGERROR)
                 return False
-        except Exception as e:
-            log(f"[Simkl API] Exception adding item to Simkl watchlist: {e}", level=LOGERROR)
-            return False
-
-    return False
 
 
 def remove_item_from_simkl_watchlist(config_db_path: str, tmdb_id: int, media_type: str) -> bool:
     """
     Removes a movie or TV show from the user's Simkl watchlist / history
     via POST https://api.simkl.com/sync/history/remove.
-    Handles rate-limit locking retries.
+    Handles rate-limit locking and 401 refresh retries.
     """
     token = ensure_valid_simkl_token(config_db_path)
     client_id = get_effective_simkl_client_id(config_db_path)
@@ -473,22 +690,32 @@ def remove_item_from_simkl_watchlist(config_db_path: str, tmdb_id: int, media_ty
         key: [{"ids": {"tmdb": int(tmdb_id)}}]
     }
 
-    for attempt in range(2):
-        try:
-            resp = simkl_post(url, params=params, headers=headers, json=payload, timeout=15)
-            if resp.status_code == 200:
-                log(f"[Simkl API] Successfully removed {media_type} {tmdb_id} from Simkl history/watchlist", level=LOGINFO)
-                return True
-            elif resp.status_code == 400 and "rate_limit" in resp.text and attempt == 0:
-                log("[Simkl API] Rate limit lock active on history/remove. Waiting 3s before retry...", level=LOGINFO)
-                time.sleep(3)
-                continue
-            else:
-                log(f"[Simkl API] Failed to remove item from Simkl watchlist (HTTP {resp.status_code}): {resp.text}", level=LOGWARNING)
+    refreshed_token = False
+    rate_limit_retried = False
+    with _SIMKL_WRITE_LOCK:
+        while True:
+            try:
+                resp = simkl_post(url, params=params, headers=headers, json=payload, timeout=15)
+                if resp.status_code == 200:
+                    log(f"[Simkl API] Successfully removed {media_type} {tmdb_id} from Simkl history/watchlist", level=LOGINFO)
+                    return True
+                elif resp.status_code == 401 and not refreshed_token:
+                    new_token = refresh_simkl_token(config_db_path)
+                    if new_token:
+                        headers = get_simkl_headers(token=new_token, client_id=client_id)
+                        refreshed_token = True
+                        continue
+                    log(f"[Simkl API] Unauthorized removing item from Simkl watchlist (HTTP 401): {resp.text}", level=LOGWARNING)
+                    return False
+                elif resp.status_code == 400 and "rate_limit" in resp.text and not rate_limit_retried:
+                    rate_limit_retried = True
+                    log("[Simkl API] Rate limit lock active on history/remove. Waiting 3s before retry...", level=LOGINFO)
+                    time.sleep(3)
+                    continue
+                else:
+                    log(f"[Simkl API] Failed to remove item from Simkl watchlist (HTTP {resp.status_code}): {resp.text}", level=LOGWARNING)
+                    return False
+            except Exception as e:
+                log(f"[Simkl API] Exception removing item from Simkl watchlist: {e}", level=LOGERROR)
                 return False
-        except Exception as e:
-            log(f"[Simkl API] Exception removing item from Simkl watchlist: {e}", level=LOGERROR)
-            return False
-
-    return False
 

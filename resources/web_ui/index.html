@@ -7108,8 +7108,10 @@ Orac Server Port: 8000 (default)</div>
                 const response = await fetch(`/api/web/list_items?list_id=${encodeURIComponent(listId)}`);
                 const data = await response.json();
                 if (data.success) {
+                    const isReadOnly = data.owned_by_user === false;
                     currentModalItems = data.items || [];
-                    renderModalItems(listId, currentModalItems, false);
+                    isCurrentModalIndex = isReadOnly;
+                    renderModalItems(listId, currentModalItems, isReadOnly);
                 } else {
                     container.innerHTML = `<div style="grid-column: 1 / -1; text-align: center; padding: 3rem; color: var(--log-error);">Failed to load items: ${data.error || 'Unknown error'}</div>`;
                 }
@@ -7359,7 +7361,10 @@ Orac Server Port: 8000 (default)</div>
                     };
 
                     const src = String(lst.source || 'trakt').toLowerCase();
-                    const badgeClass = src === 'trakt' ? 'trakt' : 'platform';
+                    const badgeClass = ['trakt', 'mdblist', 'tmdb', 'simkl', 'punchplay'].includes(src) ? src : 'platform';
+                    const listMt = String(lst.media_type || '').toLowerCase();
+                    const typeLabel = listMt === 'movie' ? 'Movies' : (listMt === 'show' ? 'TV' : (listMt === 'anime' ? 'Anime' : ''));
+                    const metaSubtitle = `${lst.user || ''}${typeLabel ? ` · ${typeLabel}` : ''}`;
                     const countText = lst.item_count !== undefined && lst.item_count !== null ? `${lst.item_count} items` : '';
 
                     row.innerHTML = `
@@ -7367,7 +7372,7 @@ Orac Server Port: 8000 (default)</div>
                             <span class="badge ${badgeClass}" style="font-size: 0.65rem; padding: 0.15rem 0.45rem; flex-shrink: 0;">${escapeHtml(src.toUpperCase())}</span>
                             <div style="display: flex; flex-direction: column; min-width: 0;">
                                 <span style="font-weight: 600; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(lst.name || lst.slug || 'List')}</span>
-                                <span style="font-size: 0.72rem; color: var(--text-muted);">${escapeHtml(lst.user || '')}</span>
+                                <span style="font-size: 0.72rem; color: var(--text-muted);">${escapeHtml(metaSubtitle)}</span>
                             </div>
                         </div>
                         <div style="display: flex; align-items: center; gap: 0.65rem; flex-shrink: 0;">
@@ -7402,6 +7407,7 @@ Orac Server Port: 8000 (default)</div>
                 user: lst.user || '',
                 slug: lst.slug || '',
                 list_name: lst.name || '',
+                list_id: lst.list_id || '',
                 item_type: normType,
                 source: lst.source || 'trakt'
             });

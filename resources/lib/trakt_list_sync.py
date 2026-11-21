@@ -6,6 +6,7 @@ from resources.lib.trakt_utils import get_trakt_watchlist
 from datetime import datetime
 from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGWARNING
 from resources.lib.db_utils import add_tvshow, insert_tv_season
+from resources.lib.db_init import ensure_lists_media_type_column
 import json
 #from resources.lib.tmdb_utils import update_show_images
 import sqlite3
@@ -107,6 +108,7 @@ def update_list_in_db(db_path, list_meta, items, tmdb_handler=None):
         list_id = f"trakt:personal:{slug}"
 
     with lock, db_connect(db_path) as conn:
+        ensure_lists_media_type_column(conn)
         list_cur = conn.cursor()
 
         # 1. Upsert list metadata.
@@ -130,7 +132,8 @@ def update_list_in_db(db_path, list_meta, items, tmdb_handler=None):
         else:
             meta_desc_str = str(meta_desc or '')
 
-        list_cur.execute("""
+        has_media_type = 'media_type' in list_meta
+        update_sql = """
             UPDATE lists SET
                 source = ?,
                 user = ?,
@@ -141,15 +144,21 @@ def update_list_in_db(db_path, list_meta, items, tmdb_handler=None):
                 owned_by_user = ?,
                 item_count_movies = ?,
                 item_count_shows = ?
-            WHERE list_id = ?
-        """, (
+        """
+        params = [
             list_meta.get('source', 'trakt'), list_meta['user']['ids']['slug'], list_meta['ids']['slug'],
             list_meta['name'], meta_desc_str, datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.000Z"),
             1 if list_meta.get('owned_by_user', False) else 0,
-            list_meta.get('item_count', {}).get('movies', 0), 
+            list_meta.get('item_count', {}).get('movies', 0),
             list_meta.get('item_count', {}).get('shows', 0),
-            list_id
-        ))
+        ]
+        if has_media_type:
+            update_sql += ", media_type = ?"
+            params.append(list_meta.get('media_type'))
+        update_sql += " WHERE list_id = ?"
+        params.append(list_id)
+
+        list_cur.execute(update_sql, tuple(params))
 
         # 2. Get current DB items for this list (keyed by trakt_id only, matching the UNIQUE constraint)
         list_cur.execute("SELECT media_type, trakt_id FROM list_items WHERE list_id=?", (list_id,))

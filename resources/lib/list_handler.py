@@ -9,23 +9,31 @@ from collections import defaultdict
 from resources.lib.tmdb_lists import TMDB_GENERIC_LISTS
 from resources.lib.trakt_list_sync import add_movie
 from resources.lib.db_utils import add_tvshow
-from resources.lib.formatting_utils import format_movie, format_tvshow
+from resources.lib.formatting_utils import format_movie, format_tvshow, format_image_url
 
-def _get_list_movies(list_name, user, movies_static_db_path, movies_dynamic_db_path, lists_db_path, preserve_order=False):
-    # Step 1: Get trakt_ids for movies in the specified list from list_items + lists DB
+def _get_list_movies(list_name, user, movies_static_db_path, movies_dynamic_db_path, lists_db_path, preserve_order=False, list_id=None):
+    # Step 1: Get TMDB IDs for movies in the specified list from list_items + lists DB
     with db_connect(lists_db_path) as lists_conn:
         lists_cursor = lists_conn.cursor()
-        lists_cursor.execute("""
-            SELECT li.tmdb_id
-            FROM list_items li
-            JOIN lists l ON li.list_id = l.list_id 
-            WHERE (l.slug = ? OR LOWER(REPLACE(REPLACE(l.name, ' ', '-'), '_', '-')) = LOWER(?)) 
-              AND li.media_type = 'movie' 
-              AND (l.user = ? OR l.user IN ('tmdb', 'external_index') OR l.list_id LIKE 'tmdb:index:%' OR l.list_id LIKE 'local:%' OR l.source = 'local')
-            ORDER BY li.id ASC
-        """, (list_name, list_name, user,))
+        if list_id:
+            lists_cursor.execute("""
+                SELECT tmdb_id
+                FROM list_items
+                WHERE list_id = ? AND media_type = 'movie'
+                ORDER BY id ASC
+            """, (list_id,))
+        else:
+            lists_cursor.execute("""
+                SELECT li.tmdb_id
+                FROM list_items li
+                JOIN lists l ON li.list_id = l.list_id 
+                WHERE (l.slug = ? OR LOWER(REPLACE(REPLACE(l.name, ' ', '-'), '_', '-')) = LOWER(?)) 
+                  AND li.media_type = 'movie' 
+                  AND (LOWER(l.user) = LOWER(?) OR l.user IN ('tmdb', 'external_index') OR l.list_id LIKE 'tmdb:index:%' OR l.list_id LIKE 'local:%' OR l.source = 'local')
+                ORDER BY li.id ASC
+            """, (list_name, list_name, user or '',))
         tmdb_ids = [row[0] for row in lists_cursor.fetchall() if row[0] and str(row[0]).lower() not in ('none', 'null', '')]
-        log(f"[Orac] _get_list_movies: Found {len(tmdb_ids)} TMDB IDs for list '{list_name}': {tmdb_ids}", level=LOGDEBUG)
+        log(f"[Orac] _get_list_movies: Found {len(tmdb_ids)} TMDB IDs for list '{list_id or list_name}': {tmdb_ids}", level=LOGDEBUG)
 
     if not tmdb_ids:
         return []
@@ -88,7 +96,7 @@ def _get_list_movies(list_name, user, movies_static_db_path, movies_dynamic_db_p
         movies.sort(key=lambda x: str(x.get("released") or 0), reverse=True)
     return movies
 
-def _get_list_shows(list_name, user, tvshows_static_db_path, tvshows_dynamic_db_path, lists_db_path, preserve_order=False):
+def _get_list_shows(list_name, user, tvshows_static_db_path, tvshows_dynamic_db_path, lists_db_path, preserve_order=False, list_id=None):
     def get_total_seasons_and_episodes(show_tmdb_id, static_conn, dynamic_conn):
         static_cursor = static_conn.cursor()
         static_cursor.execute("SELECT COUNT(DISTINCT season) FROM episodes WHERE show_id = ?", (show_tmdb_id,))
@@ -110,15 +118,23 @@ def _get_list_shows(list_name, user, tvshows_static_db_path, tvshows_dynamic_db_
 
     with db_connect(lists_db_path) as lists_conn:
         lists_cursor = lists_conn.cursor()
-        lists_cursor.execute("""
-            SELECT li.tmdb_id
-            FROM list_items li
-            JOIN lists l ON li.list_id = l.list_id 
-            WHERE (l.slug = ? OR LOWER(REPLACE(REPLACE(l.name, ' ', '-'), '_', '-')) = LOWER(?)) 
-              AND li.media_type = 'show' 
-              AND (l.user = ? OR l.user IN ('tmdb', 'external_index') OR l.list_id LIKE 'tmdb:index:%' OR l.list_id LIKE 'local:%' OR l.source = 'local')
-            ORDER BY li.id ASC
-        """, (list_name, list_name, user,))
+        if list_id:
+            lists_cursor.execute("""
+                SELECT tmdb_id
+                FROM list_items
+                WHERE list_id = ? AND media_type = 'show'
+                ORDER BY id ASC
+            """, (list_id,))
+        else:
+            lists_cursor.execute("""
+                SELECT li.tmdb_id
+                FROM list_items li
+                JOIN lists l ON li.list_id = l.list_id 
+                WHERE (l.slug = ? OR LOWER(REPLACE(REPLACE(l.name, ' ', '-'), '_', '-')) = LOWER(?)) 
+                  AND li.media_type = 'show' 
+                  AND (LOWER(l.user) = LOWER(?) OR l.user IN ('tmdb', 'external_index') OR l.list_id LIKE 'tmdb:index:%' OR l.list_id LIKE 'local:%' OR l.source = 'local')
+                ORDER BY li.id ASC
+            """, (list_name, list_name, user or '',))
         show_ids = [row[0] for row in lists_cursor.fetchall() if row[0] and str(row[0]).lower() not in ('none', 'null', '')]
 
     if not show_ids:
@@ -176,8 +192,8 @@ def _get_list_shows(list_name, user, tvshows_static_db_path, tvshows_dynamic_db_
             shows.sort(key=lambda x: id_to_index.get(x["tmdb_id"], 999))
     return shows
 
-async def handle_list_request(list_name, item_type, user, movies_dynamic_db_path, movies_static_db_path, tvshows_dynamic_db_path, tvshows_static_db_path, lists_db_path, trakt_handler=None, tmdb_handler=None, ext_indexes_db_path=None):
-    if not list_name:
+async def handle_list_request(list_name, item_type, user, movies_dynamic_db_path, movies_static_db_path, tvshows_dynamic_db_path, tvshows_static_db_path, lists_db_path, trakt_handler=None, tmdb_handler=None, ext_indexes_db_path=None, config_db_path=None, requested_list_id=None, requested_source=None):
+    if not list_name and not requested_list_id:
         return 400, "Missing list name", "text/plain"
     if not item_type:
         return 400, "Missing item type", "text/plain"
@@ -185,31 +201,50 @@ async def handle_list_request(list_name, item_type, user, movies_dynamic_db_path
     try:
         # Step 1: Check list metadata to see if it's in the library
         add_to_library = 0
-        source = 'trakt' # Default
+        source = requested_source or 'trakt' # Default
         slug = list_name
         list_user = user
-        list_id = None
+        list_id = requested_list_id
+        resolved_db_list_id = None
         
         with db_connect(lists_db_path) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            
-            # Priority 1: Exact slug and user/external index match
-            cursor.execute(
-                "SELECT list_id, source, user, slug, add_to_library FROM lists WHERE (slug = ? OR LOWER(REPLACE(REPLACE(name, ' ', '-'), '_', '-')) = LOWER(?)) AND (user = ? OR list_id LIKE 'tmdb:index:%' OR list_id LIKE 'local:%' OR source = 'local')",
-                (list_name, list_name, user)
-            )
-            row = cursor.fetchone()
-            
-            # Priority 2: Try by list_id for legacy compatibility if user passed "user:slug" as name? 
-            # Or just fallback to name match if passed slug is actually a name
+            row = None
+
+            # Priority 0: Exact list_id match when explicitly supplied
+            if requested_list_id:
+                cursor.execute(
+                    "SELECT list_id, source, user, slug, add_to_library FROM lists WHERE list_id = ?",
+                    (requested_list_id,)
+                )
+                row = cursor.fetchone()
+
+            # Priority 1: Exact slug + requested source + user/external index match
+            if not row and requested_source:
+                cursor.execute(
+                    "SELECT list_id, source, user, slug, add_to_library FROM lists WHERE (slug = ? OR LOWER(REPLACE(REPLACE(name, ' ', '-'), '_', '-')) = LOWER(?)) AND LOWER(source) = LOWER(?) AND (LOWER(user) = LOWER(?) OR list_id LIKE 'tmdb:index:%' OR list_id LIKE 'local:%' OR source = 'local')",
+                    (list_name, list_name, requested_source, user or '')
+                )
+                row = cursor.fetchone()
+
+            # Priority 2: Exact slug and user/external index match
             if not row:
-                 cursor.execute("SELECT list_id, source, user, slug, add_to_library FROM lists WHERE name = ? AND (user = ? OR list_id LIKE 'tmdb:index:%' OR list_id LIKE 'local:%' OR source = 'local') COLLATE NOCASE", (list_name, user))
+                cursor.execute(
+                    "SELECT list_id, source, user, slug, add_to_library FROM lists WHERE (slug = ? OR LOWER(REPLACE(REPLACE(name, ' ', '-'), '_', '-')) = LOWER(?)) AND (LOWER(user) = LOWER(?) OR list_id LIKE 'tmdb:index:%' OR list_id LIKE 'local:%' OR source = 'local')",
+                    (list_name, list_name, user or '')
+                )
+                row = cursor.fetchone()
+            
+            # Priority 3: Fallback to case-insensitive name match
+            if not row:
+                 cursor.execute("SELECT list_id, source, user, slug, add_to_library FROM lists WHERE name = ? COLLATE NOCASE AND (LOWER(user) = LOWER(?) OR list_id LIKE 'tmdb:index:%' OR list_id LIKE 'local:%' OR source = 'local')", (list_name, user or ''))
                  row = cursor.fetchone()
 
             if row:
                 list_id = row['list_id']
-                add_to_library = row['add_to_library']
+                resolved_db_list_id = list_id
+                add_to_library = 1 if str(row['add_to_library']).lower() in ('1', 'true') else 0
                 source = row['source']
                 slug = row['slug']
                 list_user = row['user']
@@ -219,7 +254,7 @@ async def handle_list_request(list_name, item_type, user, movies_dynamic_db_path
             else:
                 # If not found locally, we assume it's external.
                 # Construct a temporary fallback ID if needed for logging, but we mainly need source/add_to_library
-                list_id = f"{user}:{list_name}" # Legacy fallback for logging
+                list_id = requested_list_id or f"{user}:{list_name}" # Legacy fallback for logging
                 log(f"[Orac] List '{list_name}' not found in DB. Treating as external.", level=LOGDEBUG)
 
                 is_ext_index = False
@@ -233,7 +268,7 @@ async def handle_list_request(list_name, item_type, user, movies_dynamic_db_path
                             ext_cursor = ext_conn.cursor()
                             ext_cursor.execute(
                                 "SELECT id, add_to_library FROM external_indexes WHERE id = ? OR LOWER(id) = LOWER(?) OR LOWER(REPLACE(REPLACE(id, ' ', '-'), '_', '-')) = LOWER(?)",
-                                (list_name, list_name, list_name.replace('-', ' '))
+                                (list_name, list_name, (list_name or '').replace('-', ' '))
                             )
                             ext_row = ext_cursor.fetchone()
                             if ext_row:
@@ -269,9 +304,9 @@ async def handle_list_request(list_name, item_type, user, movies_dynamic_db_path
                                 list_user = 'punchplay'
                                 log(f"[Orac] List '{list_name}' recognised as PunchPlay generic list.", level=LOGDEBUG)
 
-        # Step 2: If add_to_library is 1, or source is web/mdblist, fetch from local DB
-        # (These sources always have items synced locally, so we serve from DB regardless of add_to_library)
-        if add_to_library == 1 or source in ('web', 'mdblist'):
+        # Step 2: If add_to_library is 1, or source is web, fetch from local DB
+        # (Web-sourced lists always have items synced locally, so we serve from DB regardless of add_to_library)
+        if add_to_library == 1 or source == 'web':
             results = []
             if source == 'web':
                  log(f"[Orac] List {list_name} is web-sourced. Serving from local database.", level=LOGDEBUG)
@@ -281,9 +316,9 @@ async def handle_list_request(list_name, item_type, user, movies_dynamic_db_path
 
             
             if item_type in ["movie", "all"]:
-                results.extend(_get_list_movies(list_name, user, movies_static_db_path, movies_dynamic_db_path, lists_db_path, preserve_order=preserve))
+                results.extend(_get_list_movies(list_name, user, movies_static_db_path, movies_dynamic_db_path, lists_db_path, preserve_order=preserve, list_id=resolved_db_list_id))
             if item_type in ["tvshow", "all"]:
-                results.extend(_get_list_shows(list_name, user, tvshows_static_db_path, tvshows_dynamic_db_path, lists_db_path, preserve_order=preserve))
+                results.extend(_get_list_shows(list_name, user, tvshows_static_db_path, tvshows_dynamic_db_path, lists_db_path, preserve_order=preserve, list_id=resolved_db_list_id))
             
             if not results and item_type not in ["movie", "tvshow", "all"]:
                 return 400, f"Unsupported item type: {item_type}", "text/plain"
@@ -308,9 +343,28 @@ async def handle_list_request(list_name, item_type, user, movies_dynamic_db_path
             else:
                results = await _fetch_tmdb_list_external(tmdb_handler, slug, item_type)
         elif source == 'simkl':
-            results = await _fetch_simkl_list_external(slug, item_type, tmdb_handler, movies_static_db_path, tvshows_static_db_path, lists_db_path=lists_db_path, trakt_handler=trakt_handler)
+            results = await _fetch_simkl_list_external(
+                slug,
+                item_type,
+                tmdb_handler,
+                movies_static_db_path,
+                tvshows_static_db_path,
+                lists_db_path=lists_db_path,
+                trakt_handler=trakt_handler,
+                list_id=list_id,
+                config_db_path=config_db_path,
+            )
         elif source == 'punchplay':
             results = await _fetch_punchplay_list_external(slug, item_type, tmdb_handler, movies_static_db_path, tvshows_static_db_path)
+        elif source == 'mdblist':
+            results = await _fetch_mdblist_list_external(
+                list_id,
+                item_type,
+                tmdb_handler,
+                movies_static_db_path,
+                tvshows_static_db_path,
+                config_db_path=config_db_path or getattr(trakt_handler, "config_db_path", None),
+            )
         else:
             log(f"[Orac] Unknown source '{source}' for list {list_name}", level=LOGWARNING)
             results = []
@@ -466,29 +520,41 @@ async def _enrich_items_with_metadata(items, tmdb_handler, movies_static_db_path
                 tmdb_id = item.get("tmdb_id")
                 
                 if item["media_type"] == "movie":
-                    m_cursor.execute("SELECT poster_path, fanart_path, thumbnail_path, landscape_path, tagline, runtime, rating, studio FROM movies WHERE trakt_id = ? OR tmdb_id = ?", (trakt_id, tmdb_id))
+                    m_cursor.execute("SELECT overview, poster_path, fanart_path, thumbnail_path, landscape_path, tagline, runtime, rating, studio FROM movies WHERE trakt_id = ? OR tmdb_id = ?", (trakt_id, tmdb_id))
                     row = m_cursor.fetchone()
                     if row:
-                        item.update(dict(row))
+                        for k, v in dict(row).items():
+                            if v is not None and (v != "" or not item.get(k)):
+                                item[k] = v
                 else:
-                    s_cursor.execute("SELECT poster_path, fanart_path, thumbnail_path, landscape_path, status, rating, network FROM shows WHERE show_trakt_id = ? OR show_tmdb_id = ?", (trakt_id, tmdb_id))
+                    s_cursor.execute("SELECT overview, poster_path, fanart_path, thumbnail_path, landscape_path, status, rating, network FROM shows WHERE show_trakt_id = ? OR show_tmdb_id = ?", (trakt_id, tmdb_id))
                     row = s_cursor.fetchone()
                     if row:
-                        item.update(dict(row))
+                        for k, v in dict(row).items():
+                            if v is not None and (v != "" or not item.get(k)):
+                                item[k] = v
 
-        # 2. Identify items missing images and fetch from TMDb concurrently
+        # 2. Identify items missing images and fetch from TMDb concurrently (bounded)
         missing_image_items = [item for item in items if not item.get("poster_path")]
         log(f"[Orac] Enrichment: {len(items)} items total, {len(missing_image_items)} missing images.", level=LOGINFO)
         
         if missing_image_items and tmdb_handler:
             log(f"[Orac] Fetching missing images for {len(missing_image_items)} items from TMDb...", level=LOGINFO)
             
+            sem = asyncio.Semaphore(10)
+
+            async def _bounded_fetch(item_obj, tid, mtype):
+                async with sem:
+                    await _fetch_single_tmdb_poster(
+                        tmdb_handler, tid, mtype, item_obj, movies_static_db_path, tvshows_static_db_path
+                    )
+
             tasks = []
             for item in missing_image_items:
                 tmdb_id = item.get("tmdb_id")
                 if tmdb_id:
                     media_type = 'movie' if item['media_type'] == 'movie' else 'tv'
-                    tasks.append(_fetch_single_tmdb_poster(tmdb_handler, tmdb_id, media_type, item, movies_static_db_path, tvshows_static_db_path))
+                    tasks.append(_bounded_fetch(item, tmdb_id, media_type))
             
             if tasks:
                 await asyncio.gather(*tasks)
@@ -510,10 +576,12 @@ async def _fetch_single_tmdb_poster(tmdb_handler, tmdb_id, media_type, item, mov
         if data:
             poster_path = tmdb_handler._build_url(data.get("poster_path"), 'w780')
             fanart_path = tmdb_handler._build_url(data.get("backdrop_path"), 'w1280')
+            overview = data.get("overview")
             item["poster_path"] = poster_path
             item["fanart_path"] = fanart_path
             item["thumbnail_path"] = item.get("thumbnail_path") or poster_path
             item["landscape_path"] = item.get("landscape_path") or fanart_path
+            item["overview"] = item.get("overview") or overview
             
             if media_type == 'movie':
                 tagline = data.get("tagline")
@@ -529,22 +597,23 @@ async def _fetch_single_tmdb_poster(tmdb_handler, tmdb_id, media_type, item, mov
                         cursor = conn.cursor()
                         try:
                             cursor.execute("""
-                                INSERT INTO movies (tmdb_id, trakt_id, title, year, poster_path, fanart_path, tagline, runtime, rating)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                INSERT INTO movies (tmdb_id, trakt_id, title, year, overview, poster_path, fanart_path, tagline, runtime, rating)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """, (
-                                tmdb_id, item.get("trakt_id"), item.get("title"), item.get("year"),
+                                tmdb_id, item.get("trakt_id"), item.get("title"), item.get("year"), overview,
                                 poster_path, fanart_path, tagline, runtime, rating
                             ))
                         except sqlite3.IntegrityError:
                             cursor.execute("""
                                 UPDATE movies SET 
+                                    overview = COALESCE(overview, ?),
                                     poster_path = COALESCE(poster_path, ?), 
                                     fanart_path = COALESCE(fanart_path, ?),
                                     tagline = COALESCE(tagline, ?),
                                     runtime = COALESCE(runtime, ?),
                                     rating = COALESCE(rating, ?)
                                 WHERE tmdb_id = ?
-                            """, (poster_path, fanart_path, tagline, runtime, rating, tmdb_id))
+                            """, (overview, poster_path, fanart_path, tagline, runtime, rating, tmdb_id))
                         conn.commit()
                 await asyncio.to_thread(_write_to_db)
             else:
@@ -559,21 +628,22 @@ async def _fetch_single_tmdb_poster(tmdb_handler, tmdb_id, media_type, item, mov
                         cursor = conn.cursor()
                         try:
                             cursor.execute("""
-                                INSERT INTO shows (show_tmdb_id, show_trakt_id, title, year, poster_path, fanart_path, status, rating)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                INSERT INTO shows (show_tmdb_id, show_trakt_id, title, year, overview, poster_path, fanart_path, status, rating)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """, (
-                                tmdb_id, item.get("trakt_id"), item.get("title"), item.get("year"),
+                                tmdb_id, item.get("trakt_id"), item.get("title"), item.get("year"), overview,
                                 poster_path, fanart_path, status, rating
                             ))
                         except sqlite3.IntegrityError:
                             cursor.execute("""
                                 UPDATE shows SET 
+                                    overview = COALESCE(overview, ?),
                                     poster_path = COALESCE(poster_path, ?), 
                                     fanart_path = COALESCE(fanart_path, ?),
                                     status = COALESCE(status, ?),
                                     rating = COALESCE(rating, ?)
                                 WHERE show_tmdb_id = ?
-                            """, (poster_path, fanart_path, status, rating, tmdb_id))
+                            """, (overview, poster_path, fanart_path, status, rating, tmdb_id))
                         conn.commit()
                 await asyncio.to_thread(_write_to_db)
     except Exception as e:
@@ -694,61 +764,84 @@ async def _fetch_tmdb_list_external(tmdb_handler, slug, item_type):
         return []
 
 
-async def _fetch_simkl_list_external(slug, item_type, tmdb_handler, movies_static_db_path, tvshows_static_db_path, lists_db_path=None, trakt_handler=None):
-    """Fetches a Simkl list (generic trending/popular or user custom list) on the fly."""
+def _build_external_simkl_items(raw_items, item_type):
+    """Formats normalized Simkl items (watchlist/custom list) for external list rendering."""
+    formatted_items = []
+    for item in raw_items:
+        m_type = item.get("type")
+        inner = item.get(m_type, {})
+        ids = inner.get("ids", {})
+        tmdb_id = ids.get("tmdb")
+        if not tmdb_id:
+            continue
+        if m_type == "movie" and item_type in ["movie", "all"]:
+            formatted_items.append({
+                "tmdb_id": int(tmdb_id),
+                "imdb_id": ids.get("imdb"),
+                "title": inner.get("title"),
+                "year": inner.get("year"),
+                "released": None,
+                "overview": None,
+                "poster_path": None,
+                "media_type": "movie"
+            })
+        elif m_type == "show" and item_type in ["tvshow", "all"]:
+            formatted_items.append({
+                "tmdb_id": int(tmdb_id),
+                "imdb_id": ids.get("imdb"),
+                "title": inner.get("title"),
+                "year": inner.get("year"),
+                "premiered": None,
+                "overview": None,
+                "poster_path": None,
+                "media_type": "show"
+            })
+    return formatted_items
+
+
+async def _fetch_simkl_list_external(slug, item_type, tmdb_handler, movies_static_db_path, tvshows_static_db_path, lists_db_path=None, trakt_handler=None, list_id=None, config_db_path=None):
+    """Fetches a Simkl list (generic trending/popular, watchlist, or user custom list) on the fly."""
     try:
         from resources.lib.simkl_lists import get_simkl_generic_list
         from resources.lib.simkl_api import get_effective_simkl_client_id, SIMKL_APP_NAME, fetch_simkl_custom_list_items
         from resources.lib.version import __version__
         import requests
 
+        effective_config_db_path = config_db_path or getattr(trakt_handler, "config_db_path", None)
         list_def = get_simkl_generic_list(slug)
         if not list_def:
+            if (list_id == "simkl:watchlist" or slug == "simkl-watchlist") and effective_config_db_path:
+                from resources.lib.simkl_list_sync import fetch_simkl_plantowatch
+                res = await asyncio.to_thread(fetch_simkl_plantowatch, effective_config_db_path)
+                if res and "items" in res:
+                    formatted_items = _build_external_simkl_items(res["items"], item_type)
+                    enriched = await _enrich_items_with_metadata(formatted_items, tmdb_handler, movies_static_db_path, tvshows_static_db_path)
+                    return [format_movie(item, tmdb_handler) if item.get('media_type') == 'movie' else format_tvshow(item, tmdb_handler) for item in enriched]
+                return []
+
             # Check if this is a Simkl custom list
-            config_db_path = getattr(trakt_handler, "config_db_path", None)
-            if lists_db_path and config_db_path:
+            simkl_list_id = None
+            if list_id and str(list_id).startswith("simkl:custom:"):
+                simkl_list_id = str(list_id).replace("simkl:custom:", "", 1)
+            elif lists_db_path:
                 with db_connect(lists_db_path) as conn:
                     cursor = conn.cursor()
-                    cursor.execute("SELECT list_id, name, slug FROM lists WHERE source = 'simkl' AND (slug = ? OR list_id = ? OR LOWER(REPLACE(REPLACE(name, ' ', '-'), '_', '-')) = LOWER(?))", (slug, slug, slug))
+                    cursor.execute(
+                        "SELECT list_id, name, slug FROM lists WHERE source = 'simkl' AND (slug = ? OR list_id = ? OR LOWER(REPLACE(REPLACE(name, ' ', '-'), '_', '-')) = LOWER(?))",
+                        (slug, slug, slug)
+                    )
                     row = cursor.fetchone()
-                    if row and row[0].startswith("simkl:custom:"):
-                        simkl_list_id = row[0].replace("simkl:custom:", "")
-                        res = await asyncio.to_thread(fetch_simkl_custom_list_items, config_db_path, simkl_list_id, 500, tmdb_handler)
-                        if res and "items" in res:
-                            formatted_items = []
-                            for item in res["items"]:
-                                m_type = item.get("type")
-                                inner = item.get(m_type, {})
-                                ids = inner.get("ids", {})
-                                tmdb_id = ids.get("tmdb")
-                                if not tmdb_id:
-                                    continue
-                                if m_type == "movie" and item_type in ["movie", "all"]:
-                                    formatted_items.append({
-                                        "tmdb_id": int(tmdb_id),
-                                        "imdb_id": ids.get("imdb"),
-                                        "title": inner.get("title"),
-                                        "year": inner.get("year"),
-                                        "released": None,
-                                        "overview": None,
-                                        "poster_path": None,
-                                        "media_type": "movie"
-                                    })
-                                elif m_type == "show" and item_type in ["tvshow", "all"]:
-                                    formatted_items.append({
-                                        "tmdb_id": int(tmdb_id),
-                                        "imdb_id": ids.get("imdb"),
-                                        "title": inner.get("title"),
-                                        "year": inner.get("year"),
-                                        "premiered": None,
-                                        "overview": None,
-                                        "poster_path": None,
-                                        "media_type": "show"
-                                    })
-                            enriched = await _enrich_items_with_metadata(formatted_items, tmdb_handler, movies_static_db_path, tvshows_static_db_path)
-                            return [format_movie(item, tmdb_handler) if item.get('media_type') == 'movie' else format_tvshow(item, tmdb_handler) for item in enriched]
+                    if row and str(row[0]).startswith("simkl:custom:"):
+                        simkl_list_id = str(row[0]).replace("simkl:custom:", "", 1)
 
-            log(f"[Orac] Unknown Simkl generic list slug: {slug}", level=LOGWARNING)
+            if simkl_list_id and effective_config_db_path:
+                res = await asyncio.to_thread(fetch_simkl_custom_list_items, effective_config_db_path, simkl_list_id, 500, tmdb_handler)
+                if res and not res.get("error") and "items" in res:
+                    formatted_items = _build_external_simkl_items(res["items"], item_type)
+                    enriched = await _enrich_items_with_metadata(formatted_items, tmdb_handler, movies_static_db_path, tvshows_static_db_path)
+                    return [format_movie(item, tmdb_handler) if item.get('media_type') == 'movie' else format_tvshow(item, tmdb_handler) for item in enriched]
+
+            log(f"[Orac] Unknown Simkl list slug/id: {slug} ({list_id})", level=LOGWARNING)
             return []
 
         client_id = get_effective_simkl_client_id()
@@ -886,13 +979,215 @@ async def _fetch_punchplay_list_external(slug, item_type, tmdb_handler, movies_s
         return []
 
 
+async def _fetch_mdblist_list_external(list_id, item_type, tmdb_handler, movies_static_db_path, tvshows_static_db_path, config_db_path=None):
+    """Fetches an MDBList list (regular, liked, external, or watchlist) on the fly when not in library."""
+    try:
+        from resources.lib.mdblist_list_sync import (
+            get_mdblist_api_key,
+            fetch_mdblist_watchlist_items,
+            fetch_mdblist_list_items,
+            _normalise_mdblist_items,
+        )
+
+        api_key = get_mdblist_api_key(config_db_path)
+        if not api_key:
+            log(f"[Orac] Missing MDBList API key for external fetch of {list_id}", level=LOGWARNING)
+            return []
+
+        list_id_str = str(list_id or "")
+        if list_id_str == "mdblist:watchlist":
+            raw_items = await asyncio.to_thread(fetch_mdblist_watchlist_items, api_key)
+        elif list_id_str.startswith("mdblist:external:"):
+            numeric_id = list_id_str.replace("mdblist:external:", "", 1)
+            raw_items = await asyncio.to_thread(fetch_mdblist_list_items, numeric_id, api_key, True)
+        elif list_id_str.startswith("mdblist:"):
+            numeric_id = list_id_str.replace("mdblist:", "", 1)
+            raw_items = await asyncio.to_thread(fetch_mdblist_list_items, numeric_id, api_key, False)
+        elif list_id_str.isdigit():
+            raw_items = await asyncio.to_thread(fetch_mdblist_list_items, list_id_str, api_key, False)
+        else:
+            log(f"[Orac] Unrecognised MDBList list_id for external fetch: {list_id}", level=LOGWARNING)
+            return []
+
+        if not raw_items:
+            return []
+
+        normalised = _normalise_mdblist_items(raw_items)
+        formatted_items = []
+        for item in normalised:
+            tmdb_id = item.get("tmdb_id")
+            if not tmdb_id and item.get("imdb_id") and tmdb_handler:
+                try:
+                    res = await asyncio.to_thread(tmdb_handler.find_by_external_id, item["imdb_id"], "imdb_id")
+                    if res:
+                        tmdb_id = res.get("id")
+                except Exception as resolve_err:
+                    log(f"[Orac] MDBList external resolve error for {item.get('imdb_id')}: {resolve_err}", level=LOGWARNING)
+            if not tmdb_id:
+                continue
+
+            media_type = item.get("media_type")
+            if media_type == "movie" and item_type in ["movie", "all"]:
+                formatted_items.append({
+                    "tmdb_id": int(tmdb_id),
+                    "imdb_id": item.get("imdb_id"),
+                    "title": item.get("title"),
+                    "year": item.get("year"),
+                    "released": item.get("release_date"),
+                    "overview": None,
+                    "poster_path": None,
+                    "media_type": "movie",
+                })
+            elif media_type == "show" and item_type in ["tvshow", "all"]:
+                formatted_items.append({
+                    "tmdb_id": int(tmdb_id),
+                    "imdb_id": item.get("imdb_id"),
+                    "title": item.get("title"),
+                    "year": item.get("year"),
+                    "premiered": item.get("release_date"),
+                    "overview": None,
+                    "poster_path": None,
+                    "media_type": "show",
+                })
+
+        if not formatted_items:
+            return []
+
+        enriched = await _enrich_items_with_metadata(formatted_items, tmdb_handler, movies_static_db_path, tvshows_static_db_path)
+        return [
+            format_movie(item, tmdb_handler) if item.get("media_type") == "movie" else format_tvshow(item, tmdb_handler)
+            for item in enriched
+        ]
+    except Exception as e:
+        log(f"[Orac] Error fetching MDBList list {list_id} externally: {e}", level=LOGERROR)
+        return []
+
+
+def _lookup_static_item_ids(item_type, tmdb_id, movies_static_db_path, tvshows_static_db_path):
+    """Returns (trakt_id, imdb_id) from local static DBs, guarding optional imdb_id column."""
+    trakt_id = None
+    imdb_id = None
+    try:
+        db_path = movies_static_db_path if item_type == 'movie' else tvshows_static_db_path
+        if not db_path:
+            return None, None
+        id_col = "tmdb_id" if item_type == 'movie' else "show_tmdb_id"
+        trakt_col = "trakt_id" if item_type == 'movie' else "show_trakt_id"
+        table_name = "movies" if item_type == 'movie' else "shows"
+        with db_connect(db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(f"PRAGMA table_info({table_name})")
+            cols = {r[1] for r in cursor.fetchall()}
+            if "imdb_id" in cols:
+                cursor.execute(f"SELECT {trakt_col}, imdb_id FROM {table_name} WHERE {id_col} = ?", (tmdb_id,))
+                row = cursor.fetchone()
+                if row:
+                    trakt_id, imdb_id = row[0], row[1]
+            else:
+                cursor.execute(f"SELECT {trakt_col} FROM {table_name} WHERE {id_col} = ?", (tmdb_id,))
+                row = cursor.fetchone()
+                if row:
+                    trakt_id = row[0]
+    except Exception:
+        pass
+    return trakt_id, imdb_id
+
+
+def _resolve_list_metadata_for_write(lists_db_path, requested_list_id, requested_source, slug, user):
+    """
+    Resolves (list_id, provider, resolved_slug, list_media_type, owned_by_user) from lists DB
+    using explicit list_id first, then source+slug+user disambiguation.
+    """
+    provider = requested_source or 'trakt'
+    list_id = None
+    resolved_slug = slug
+    list_media_type = None
+    owned_by_user = None
+
+    with db_connect(lists_db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(lists)")
+        cols = {r[1] for r in cursor.fetchall()}
+        media_col = "media_type" if "media_type" in cols else "NULL AS media_type"
+        owned_col = "owned_by_user" if "owned_by_user" in cols else "1 AS owned_by_user"
+
+        row = None
+        matched_by_id = False
+
+        if requested_list_id:
+            cursor.execute(
+                f"SELECT list_id, source, slug, {media_col}, {owned_col} FROM lists WHERE list_id = ?",
+                (requested_list_id,)
+            )
+            row = cursor.fetchone()
+            if row:
+                matched_by_id = True
+
+        if not row and requested_source and slug:
+            cursor.execute(
+                f"SELECT list_id, source, slug, {media_col}, {owned_col} FROM lists WHERE slug = ? AND LOWER(source) = LOWER(?) AND LOWER(user) = LOWER(?)",
+                (slug, requested_source, user or '')
+            )
+            row = cursor.fetchone()
+            if not row:
+                cursor.execute(
+                    f"SELECT list_id, source, slug, {media_col}, {owned_col} FROM lists WHERE slug = ? AND LOWER(source) = LOWER(?)",
+                    (slug, requested_source)
+                )
+                row = cursor.fetchone()
+
+        if not row and slug:
+            cursor.execute(
+                f"SELECT list_id, source, slug, {media_col}, {owned_col} FROM lists WHERE slug = ? AND LOWER(user) = LOWER(?)",
+                (slug, user or '')
+            )
+            row = cursor.fetchone()
+            if not row:
+                cursor.execute(
+                    f"SELECT list_id, source, slug, {media_col}, {owned_col} FROM lists WHERE slug = ? AND LOWER(source) = LOWER(?)",
+                    (slug, provider)
+                )
+                row = cursor.fetchone()
+
+        if row:
+            list_id = row[0]
+            if matched_by_id or not requested_source:
+                provider = row[1] or provider
+            if row[2]:
+                resolved_slug = row[2]
+            list_media_type = row[3]
+            owned_by_user = row[4]
+
+    if not list_id:
+        list_id = requested_list_id or f"{provider}:personal:{slug}"
+        log(f"[Orac] List '{slug}' not found locally for list write. Using fallback ID: {list_id}", level=LOGWARNING)
+
+    return list_id, provider, resolved_slug, list_media_type, owned_by_user
+
+
+def _validate_simkl_list_write(provider, list_id, list_name, list_owned_by_user, list_media_type, item_type, check_media_type=True):
+    """Validates write permissions and single-type compatibility for Simkl custom lists."""
+    if provider != 'simkl' or not str(list_id).startswith('simkl:custom:'):
+        return None
+    if list_owned_by_user is not None and int(list_owned_by_user) == 0:
+        return {'status': 'error', 'message': 'This Simkl list is read-only and cannot be modified'}
+    if check_media_type:
+        norm_list_mt = str(list_media_type or '').lower()
+        if norm_list_mt in ('movie', 'movies') and item_type != 'movie':
+            return {'status': 'error', 'message': f"List '{list_name}' only accepts movies"}
+        if norm_list_mt in ('show', 'tv', 'tvshow', 'shows') and item_type != 'tvshow':
+            return {'status': 'error', 'message': f"List '{list_name}' only accepts TV shows"}
+    return None
+
+
 def add_to_list(payload, trakt_handler, tmdb_handler, lists_db_path, movies_static_db_path, tvshows_static_db_path, trakt_update_queue_path, movies_dynamic_db_path=None):
     list_name = payload.get("list_name", [None])[0]
     user = payload.get("user", [None])[0]
     slug = payload.get("slug", [None])[0]
     tmdb_id_str = payload.get("tmdb_id", [None])[0]
     raw_item_type = payload.get("item_type", [None])[0]  # 'movie', 'tvshow', 'tv', or 'show'
-    requested_source = payload.get("source", [None])[0]  # explicit source from caller (e.g. 'tmdb', 'trakt')
+    requested_source = payload.get("source", [None])[0]  # explicit source from caller (e.g. 'tmdb', 'trakt', 'simkl')
+    requested_list_id = payload.get("list_id", [None])[0]
 
     if not list_name or not user or not tmdb_id_str or not raw_item_type:
         return {'status': 'error', 'message': 'Missing name, type, or tmdb_id'}
@@ -904,102 +1199,71 @@ def add_to_list(payload, trakt_handler, tmdb_handler, lists_db_path, movies_stat
     except ValueError:
         return {'status': 'error', 'message': 'Invalid tmdb_id format'}
 
-    trakt_id = None
     # Step 1: Ensure the item exists in the static DB, add it in background if not.
     try:
-        if item_type == 'movie':
-            with db_connect(movies_static_db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT trakt_id FROM movies WHERE tmdb_id = ?", (tmdb_id,))
-                row = cursor.fetchone()
-                if not row:
-                    log(f"Movie with TMDb ID {tmdb_id} not in DB. Fetching from Trakt/TMDb.", LOGINFO)
-                    movie_data = None
-                    if trakt_handler:
-                        try:
-                            response = trakt_handler._get(f"/search/tmdb/{tmdb_id}?type=movie&extended=full")
-                            if response and response.status_code == 200 and response.json():
-                                movie_data = response.json()[0].get('movie')
-                                if movie_data:
-                                    trakt_id = movie_data.get('ids', {}).get('trakt')
-                        except Exception:
-                            pass
-                    if not trakt_id:
-                        trakt_id = -tmdb_id
-                    if not movie_data:
-                        movie_data = {"ids": {"trakt": trakt_id, "tmdb": tmdb_id}, "title": f"Movie {tmdb_id}"}
-                    if movies_dynamic_db_path and tmdb_handler:
-                        import threading
-                        from resources.lib.trakt_list_sync import _add_movie_in_thread
-                        threading.Thread(
-                            target=_add_movie_in_thread,
-                            args=(movie_data, movies_static_db_path, movies_dynamic_db_path, tmdb_handler),
-                            daemon=True
-                        ).start()
-                else:
-                    trakt_id = row[0]
-        elif item_type == 'tvshow':
-            with db_connect(tvshows_static_db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT show_trakt_id FROM shows WHERE show_tmdb_id = ?", (tmdb_id,))
-                row = cursor.fetchone()
-                if not row:
-                    log(f"Show with TMDb ID {tmdb_id} not in DB. Fetching from Trakt/TMDb.", LOGINFO)
-                    show_data = None
-                    if trakt_handler:
-                        try:
-                            response = trakt_handler._get(f"/search/tmdb/{tmdb_id}?type=show&extended=full")
-                            if response and response.status_code == 200 and response.json():
-                                show_data = response.json()[0].get('show')
-                                if show_data:
-                                    trakt_id = show_data.get('ids', {}).get('trakt')
-                        except Exception:
-                            pass
-                    if not trakt_id:
-                        trakt_id = -tmdb_id
-                    if not show_data:
-                        show_data = {"ids": {"trakt": trakt_id, "tmdb": tmdb_id}, "title": f"Show {tmdb_id}"}
-                    if tmdb_handler:
-                        import threading
-                        from resources.lib.trakt_list_sync import _add_show_in_thread
-                        threading.Thread(
-                            target=_add_show_in_thread,
-                            args=(show_data, tvshows_static_db_path, trakt_update_queue_path, trakt_handler, tmdb_handler),
-                            daemon=True
-                        ).start()
-                else:
-                    trakt_id = row[0]
+        trakt_id, imdb_id = _lookup_static_item_ids(item_type, tmdb_id, movies_static_db_path, tvshows_static_db_path)
 
-        # Determine Provider and Real List ID
-        # requested_source from the caller (Liberator) takes priority to avoid ambiguity
-        # between same-named lists from different providers (e.g. Trakt watchlist vs TMDB watchlist)
-        provider = requested_source or 'trakt'
-        list_id = None
+        if trakt_id is None:
+            if item_type == 'movie':
+                log(f"Movie with TMDb ID {tmdb_id} not in DB. Fetching from Trakt/TMDb.", LOGINFO)
+                movie_data = None
+                if trakt_handler:
+                    try:
+                        response = trakt_handler._get(f"/search/tmdb/{tmdb_id}?type=movie&extended=full")
+                        if response and response.status_code == 200 and response.json():
+                            movie_data = response.json()[0].get('movie')
+                            if movie_data:
+                                trakt_id = movie_data.get('ids', {}).get('trakt')
+                                imdb_id = imdb_id or movie_data.get('ids', {}).get('imdb')
+                    except Exception:
+                        pass
+                if not trakt_id:
+                    trakt_id = -tmdb_id
+                if not movie_data:
+                    movie_data = {"ids": {"trakt": trakt_id, "tmdb": tmdb_id}, "title": f"Movie {tmdb_id}"}
+                if movies_dynamic_db_path and tmdb_handler:
+                    import threading
+                    from resources.lib.trakt_list_sync import _add_movie_in_thread
+                    threading.Thread(
+                        target=_add_movie_in_thread,
+                        args=(movie_data, movies_static_db_path, movies_dynamic_db_path, tmdb_handler),
+                        daemon=True
+                    ).start()
+            elif item_type == 'tvshow':
+                log(f"Show with TMDb ID {tmdb_id} not in DB. Fetching from Trakt/TMDb.", LOGINFO)
+                show_data = None
+                if trakt_handler:
+                    try:
+                        response = trakt_handler._get(f"/search/tmdb/{tmdb_id}?type=show&extended=full")
+                        if response and response.status_code == 200 and response.json():
+                            show_data = response.json()[0].get('show')
+                            if show_data:
+                                trakt_id = show_data.get('ids', {}).get('trakt')
+                                imdb_id = imdb_id or show_data.get('ids', {}).get('imdb')
+                    except Exception:
+                        pass
+                if not trakt_id:
+                    trakt_id = -tmdb_id
+                if not show_data:
+                    show_data = {"ids": {"trakt": trakt_id, "tmdb": tmdb_id}, "title": f"Show {tmdb_id}"}
+                if tmdb_handler:
+                    import threading
+                    from resources.lib.trakt_list_sync import _add_show_in_thread
+                    threading.Thread(
+                        target=_add_show_in_thread,
+                        args=(show_data, tvshows_static_db_path, trakt_update_queue_path, trakt_handler, tmdb_handler),
+                        daemon=True
+                    ).start()
 
-        with db_connect(lists_db_path) as conn:
-            cursor = conn.cursor()
-            # Try to find the list by user and slug
-            cursor.execute("SELECT list_id, source FROM lists WHERE slug = ? AND user = ?", (slug, user))
-            row = cursor.fetchone()
-
-            if row:
-                list_id = row[0]
-                # Only override provider from DB if caller didn't specify one
-                if not requested_source:
-                    provider = row[1]
-            else:
-                # Fallback: Try just slug
-                cursor.execute("SELECT list_id, source FROM lists WHERE slug = ? AND source = ?", (slug, provider))
-                row = cursor.fetchone()
-                if row:
-                    list_id = row[0]
-                    if not requested_source:
-                        provider = row[1]
-
-        if not list_id:
-            # Construct fallback list_id based on resolved provider
-            list_id = f"{provider}:personal:{slug}"
-            log(f"[Orac] List '{slug}' not found locally for add_to_list. Using fallback ID: {list_id}", level=LOGWARNING)
+        # Resolve target list row and validate Simkl custom list constraints
+        list_id, provider, resolved_slug, list_media_type, list_owned_by_user = _resolve_list_metadata_for_write(
+            lists_db_path, requested_list_id, requested_source, slug, user
+        )
+        validation_err = _validate_simkl_list_write(
+            provider, list_id, list_name, list_owned_by_user, list_media_type, item_type, check_media_type=True
+        )
+        if validation_err:
+            return validation_err
 
         # Step 2: Add item to the list_items table and update list count
         with db_connect(lists_db_path) as conn:
@@ -1026,9 +1290,12 @@ def add_to_list(payload, trakt_handler, tmdb_handler, lists_db_path, movies_stat
             cursor = conn.cursor()
             queue_payload = {
                 "list_name": list_name,
+                "list_id": list_id,
+                "list_media_type": list_media_type,
                 "item_type": item_type,
                 "tmdb_id": tmdb_id,
-                "slug": slug,
+                "imdb_id": imdb_id,
+                "slug": resolved_slug,
                 "source": provider
             }
             cursor.execute("""
@@ -1054,6 +1321,7 @@ def remove_from_list(payload, trakt_handler, tmdb_handler, lists_db_path, movies
     tmdb_id_str = payload.get("tmdb_id", [None])[0]
     raw_item_type = payload.get("item_type", [None])[0]  # 'movie', 'tvshow', 'tv', or 'show'
     requested_source = payload.get("source", [None])[0]  # explicit source from caller
+    requested_list_id = payload.get("list_id", [None])[0]
 
     if not list_name or not user or not tmdb_id_str or not raw_item_type:
         return {'status': 'error', 'message': 'Missing name, type, or tmdb_id'}
@@ -1066,62 +1334,29 @@ def remove_from_list(payload, trakt_handler, tmdb_handler, lists_db_path, movies
         return {'status': 'error', 'message': 'Invalid tmdb_id format'}
 
     try:
-        trakt_id = None
-        try:
-            if item_type == 'movie':
-                with db_connect(movies_static_db_path) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT trakt_id FROM movies WHERE tmdb_id = ?", (tmdb_id,))
-                    row = cursor.fetchone()
-                    if row:
-                        trakt_id = row[0]
-            else:
-                with db_connect(tvshows_static_db_path) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT show_trakt_id FROM shows WHERE show_tmdb_id = ?", (tmdb_id,))
-                    row = cursor.fetchone()
-                    if row:
-                        trakt_id = row[0]
-        except Exception:
-            pass
-
+        trakt_id, imdb_id = _lookup_static_item_ids(item_type, tmdb_id, movies_static_db_path, tvshows_static_db_path)
         trakt_id_str = str(trakt_id) if trakt_id else '0'
 
-        # Resolve provider first — requested_source takes priority over DB lookup
-        provider = requested_source or 'trakt'
-        list_id = None
+        list_id, provider, resolved_slug, list_media_type, list_owned_by_user = _resolve_list_metadata_for_write(
+            lists_db_path, requested_list_id, requested_source, slug, user
+        )
+        validation_err = _validate_simkl_list_write(
+            provider, list_id, list_name, list_owned_by_user, list_media_type, item_type, check_media_type=False
+        )
+        if validation_err:
+            return validation_err
 
-        with db_connect(lists_db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT list_id, source FROM lists WHERE slug = ? AND user = ?", (slug, user))
-            row = cursor.fetchone()
-            if row:
-                list_id = row[0]
-                if not requested_source:
-                    provider = row[1]
-            else:
-                cursor.execute("SELECT list_id, source FROM lists WHERE slug = ? AND source = ?", (slug, provider))
-                row = cursor.fetchone()
-                if row:
-                    list_id = row[0]
-                    if not requested_source:
-                        provider = row[1]
-
-        if not list_id:
-            list_id = f"{provider}:personal:{slug}"
-            log(f"[Orac] List '{slug}' not found locally for remove_from_list. Using fallback ID: {list_id}", level=LOGWARNING)
-        
         # Step 2: Remove item from the list_items table and update list count
         if list_id:
             with db_connect(lists_db_path) as conn:
                 cursor = conn.cursor()
                 db_item_type = 'show' if item_type == 'tvshow' else 'movie'
-    
+
                 cursor.execute("""
                     DELETE FROM list_items
                     WHERE list_id = ? AND media_type = ? AND (tmdb_id = ? OR (? != '0' AND trakt_id = ?));
                 """, (list_id, db_item_type, str(tmdb_id), trakt_id_str, trakt_id_str))
-    
+
                 # Only update the count if a row was deleted
                 if cursor.rowcount > 0:
                     log(f"Item {tmdb_id} removed from list {list_id}. Updating count.", LOGINFO)
@@ -1136,9 +1371,12 @@ def remove_from_list(payload, trakt_handler, tmdb_handler, lists_db_path, movies
             cursor = conn.cursor()
             queue_payload = {
                 "list_name": list_name,
+                "list_id": list_id,
+                "list_media_type": list_media_type,
                 "item_type": item_type,
                 "tmdb_id": tmdb_id,
-                "slug": slug,
+                "imdb_id": imdb_id,
+                "slug": resolved_slug,
                 "source": provider
             }
             cursor.execute("""
@@ -1255,3 +1493,212 @@ def _enrich_external_results_watched_status(results, user, movies_dynamic_db_pat
             log(f"[Orac] Error enriching external show results: {e}", level=LOGERROR)
 
     return results
+
+
+async def get_web_list_items(
+    list_id,
+    lists_db_path,
+    movies_static_db_path,
+    movies_dynamic_db_path,
+    tvshows_static_db_path,
+    tvshows_dynamic_db_path,
+    trakt_handler=None,
+    tmdb_handler=None,
+    ext_indexes_db_path=None,
+    config_db_path=None,
+):
+    """Returns formatted items for the Web UI list modal, falling back to live external fetch when not in library."""
+    items = []
+    list_meta = None
+    list_rows = []
+
+    with db_connect(lists_db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT list_id, source, user, owned_by_user, slug, name, add_to_library FROM lists WHERE list_id = ?",
+            (list_id,),
+        )
+        row = cursor.fetchone()
+        if row:
+            list_meta = dict(row)
+
+        cursor.execute(
+            """
+            SELECT media_type, tmdb_id, trakt_id
+            FROM list_items
+            WHERE list_id = ?
+            ORDER BY id ASC
+            """,
+            (list_id,),
+        )
+        list_rows = [dict(r) for r in cursor.fetchall()]
+
+    owned_by_user = bool(list_meta["owned_by_user"]) if list_meta else False
+    in_library = (str(list_meta["add_to_library"]).lower() in ("1", "true")) if list_meta else False
+
+    if list_rows:
+        movies_conn = db_connect(movies_static_db_path)
+        movies_conn.row_factory = sqlite3.Row
+        movies_cur = movies_conn.cursor()
+
+        tvshows_conn = db_connect(tvshows_static_db_path)
+        tvshows_conn.row_factory = sqlite3.Row
+        tvshows_cur = tvshows_conn.cursor()
+
+        try:
+            for row in list_rows:
+                media_type = row["media_type"]
+                tmdb_id = row["tmdb_id"]
+                trakt_id = row["trakt_id"]
+
+                item_details = {
+                    "media_type": media_type,
+                    "tmdb_id": tmdb_id,
+                    "trakt_id": trakt_id,
+                    "title": "Unknown",
+                    "year": 0,
+                    "poster_path": None,
+                    "rating": 0.0,
+                    "overview": "",
+                }
+
+                if media_type == "movie":
+                    if tmdb_id:
+                        movies_cur.execute(
+                            """
+                            SELECT title, year, poster_path, rating, overview
+                            FROM movies
+                            WHERE tmdb_id = ?
+                            """,
+                            (tmdb_id,),
+                        )
+                    elif trakt_id:
+                        movies_cur.execute(
+                            """
+                            SELECT title, year, poster_path, rating, overview
+                            FROM movies
+                            WHERE trakt_id = ?
+                            """,
+                            (trakt_id,),
+                        )
+                    else:
+                        movies_cur.execute("SELECT 1 WHERE 0")
+
+                    m_row = movies_cur.fetchone()
+                    if m_row:
+                        item_details.update({
+                            "title": m_row["title"],
+                            "year": m_row["year"],
+                            "poster_path": format_image_url(m_row["poster_path"], "w780", tmdb_handler),
+                            "rating": m_row["rating"] or 0.0,
+                            "overview": m_row["overview"] or "",
+                        })
+                    elif tmdb_id and tmdb_handler:
+                        try:
+                            tmdb_data = await asyncio.to_thread(tmdb_handler.get_movie_details, int(tmdb_id))
+                            if tmdb_data:
+                                item_details.update({
+                                    "title": tmdb_data.get("title") or "Unknown",
+                                    "year": int((tmdb_data.get("release_date") or "0")[:4]) if tmdb_data.get("release_date") else 0,
+                                    "poster_path": format_image_url(tmdb_data.get("poster_path"), "w780", tmdb_handler),
+                                    "rating": tmdb_data.get("vote_average") or 0.0,
+                                    "overview": tmdb_data.get("overview") or "",
+                                })
+                        except Exception:
+                            pass
+                elif media_type == "show":
+                    if tmdb_id:
+                        tvshows_cur.execute(
+                            """
+                            SELECT title, year, poster_path, rating, overview
+                            FROM shows
+                            WHERE show_tmdb_id = ?
+                            """,
+                            (tmdb_id,),
+                        )
+                    elif trakt_id:
+                        tvshows_cur.execute(
+                            """
+                            SELECT title, year, poster_path, rating, overview
+                            FROM shows
+                            WHERE show_trakt_id = ?
+                            """,
+                            (trakt_id,),
+                        )
+                    else:
+                        tvshows_cur.execute("SELECT 1 WHERE 0")
+
+                    s_row = tvshows_cur.fetchone()
+                    if s_row:
+                        item_details.update({
+                            "title": s_row["title"],
+                            "year": s_row["year"],
+                            "poster_path": format_image_url(s_row["poster_path"], "w780", tmdb_handler),
+                            "rating": s_row["rating"] or 0.0,
+                            "overview": s_row["overview"] or "",
+                        })
+                    elif tmdb_id and tmdb_handler:
+                        try:
+                            tmdb_data = await asyncio.to_thread(tmdb_handler.get_show_details, int(tmdb_id))
+                            if tmdb_data:
+                                item_details.update({
+                                    "title": tmdb_data.get("name") or "Unknown",
+                                    "year": int((tmdb_data.get("first_air_date") or "0")[:4]) if tmdb_data.get("first_air_date") else 0,
+                                    "poster_path": format_image_url(tmdb_data.get("poster_path"), "w780", tmdb_handler),
+                                    "rating": tmdb_data.get("vote_average") or 0.0,
+                                    "overview": tmdb_data.get("overview") or "",
+                                })
+                        except Exception:
+                            pass
+
+                items.append(item_details)
+        finally:
+            movies_conn.close()
+            tvshows_conn.close()
+
+    elif (list_meta and not in_library) or str(list_id).startswith("tmdb:index:"):
+        if list_meta:
+            req_name = list_meta["slug"] or list_meta["name"] or list_id
+            req_user = list_meta["user"] or ""
+            req_source = list_meta["source"]
+        else:
+            req_name = str(list_id).replace("tmdb:index:", "", 1)
+            req_user = "external_index"
+            req_source = "tmdb"
+
+        status, body, _ = await handle_list_request(
+            req_name,
+            "all",
+            req_user,
+            movies_dynamic_db_path,
+            movies_static_db_path,
+            tvshows_dynamic_db_path,
+            tvshows_static_db_path,
+            lists_db_path,
+            trakt_handler=trakt_handler,
+            tmdb_handler=tmdb_handler,
+            ext_indexes_db_path=ext_indexes_db_path,
+            config_db_path=config_db_path,
+            requested_list_id=list_id,
+            requested_source=req_source,
+        )
+        if status == 200 and body:
+            raw_results = json.loads(body)
+            for r in raw_results:
+                items.append({
+                    "media_type": "movie" if (r.get("media_type") or "movie") == "movie" else "show",
+                    "tmdb_id": r.get("tmdb_id") or r.get("id"),
+                    "trakt_id": r.get("trakt_id"),
+                    "title": r.get("title") or r.get("name") or "Unknown",
+                    "year": r.get("year") or 0,
+                    "poster_path": format_image_url(r.get("poster_path"), "w780", tmdb_handler),
+                    "rating": r.get("rating") or r.get("vote_average") or 0.0,
+                    "overview": r.get("overview") or "",
+                })
+
+    return {
+        "items": items,
+        "owned_by_user": owned_by_user,
+        "in_library": in_library,
+    }

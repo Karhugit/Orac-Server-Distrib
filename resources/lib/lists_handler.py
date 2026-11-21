@@ -143,21 +143,9 @@ def get_generic_lists(db_path, list_name, item_type, ext_indexes_db_path=None):
     log(f"[Orac] Found {len(formatted_lists)} generic lists", level=LOGDEBUG)
     return formatted_lists
 
-def get_add_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_static_db_path, username=None, tmdb_handler=None):
-    """
-    Get lists that a given item can be added to.
-    This includes all personal lists that do not already contain the item.
-    """
-    if not tmdb_id:
-        log("[Orac] get_add_options called without a tmdb_id.", level=LOGERROR)
-        return []
-
-    norm_type = 'movie' if str(item_type).lower() == 'movie' else 'tvshow'
-    db_media_type = 'movie' if norm_type == 'movie' else 'show'
-    tmdb_id_str = str(tmdb_id)
-
+def _lookup_trakt_id_str(norm_type, tmdb_id, movies_static_db_path, tvshows_static_db_path):
+    """Resolves trakt_id as string ('0' if missing) for matching list_items."""
     trakt_id = None
-    # Step 1: Get the trakt_id from the tmdb_id if present in static DB
     try:
         if norm_type == 'movie':
             with db_connect(movies_static_db_path) as conn:
@@ -175,8 +163,29 @@ def get_add_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_
                     trakt_id = row[0]
     except Exception as e:
         log(f"[Orac] Error getting trakt_id for tmdb_id {tmdb_id}: {e}", level=LOGERROR)
+    return str(trakt_id) if trakt_id else '0'
 
-    trakt_id_str = str(trakt_id) if trakt_id else '0'
+
+def _lists_has_column(cursor, column_name):
+    """Returns True if the lists table contains column_name."""
+    cursor.execute("PRAGMA table_info(lists)")
+    return any(row[1] == column_name for row in cursor.fetchall())
+
+
+def get_add_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_static_db_path, username=None, tmdb_handler=None):
+    """
+    Get lists that a given item can be added to.
+    This includes all personal lists that do not already contain the item,
+    filtered for single-type compatibility (e.g. Simkl movie/tv custom lists).
+    """
+    if not tmdb_id:
+        log("[Orac] get_add_options called without a tmdb_id.", level=LOGERROR)
+        return []
+
+    norm_type = 'movie' if str(item_type).lower() == 'movie' else 'tvshow'
+    db_media_type = 'movie' if norm_type == 'movie' else 'show'
+    tmdb_id_str = str(tmdb_id)
+    trakt_id_str = _lookup_trakt_id_str(norm_type, tmdb_id, movies_static_db_path, tvshows_static_db_path)
 
     # Step 2: Get all personal lists that do NOT contain this item (matched by tmdb_id or trakt_id)
     formatted_lists = []
@@ -184,11 +193,12 @@ def get_add_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_
         with db_connect(db_path) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
+            media_col = "media_type" if _lists_has_column(cursor, "media_type") else "NULL AS media_type"
 
-            cursor.execute("""
-                SELECT list_id, name, user, slug, source, item_count_movies + item_count_shows AS item_count
+            cursor.execute(f"""
+                SELECT list_id, name, user, slug, source, {media_col}, item_count_movies + item_count_shows AS item_count
                 FROM lists
-                WHERE owned_by_user = true AND list_id NOT IN (
+                WHERE owned_by_user = 1 AND list_id NOT IN (
                     SELECT list_id FROM list_items
                     WHERE media_type = ? AND (tmdb_id = ? OR (? != '0' AND trakt_id = ?))
                 )
@@ -201,6 +211,11 @@ def get_add_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_
                 if norm_type == 'movie' and slug_val == 'collection-tvshows':
                     continue
                 if norm_type == 'tvshow' and slug_val == 'collection-movies':
+                    continue
+                list_mt = (d.get('media_type') or '').lower()
+                if norm_type == 'movie' and list_mt in ('show', 'tv', 'tvshow', 'shows'):
+                    continue
+                if norm_type == 'tvshow' and list_mt in ('movie', 'movies'):
                     continue
                 formatted_lists.append(d)
     except Exception as e:
@@ -234,28 +249,7 @@ def get_remove_options(db_path, item_type, tmdb_id, movies_static_db_path, tvsho
     norm_type = 'movie' if str(item_type).lower() == 'movie' else 'tvshow'
     db_media_type = 'movie' if norm_type == 'movie' else 'show'
     tmdb_id_str = str(tmdb_id)
-
-    trakt_id = None
-    # Step 1: Get the trakt_id from the tmdb_id if present in static DB
-    try:
-        if norm_type == 'movie':
-            with db_connect(movies_static_db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT trakt_id FROM movies WHERE tmdb_id = ?", (tmdb_id,))
-                row = cursor.fetchone()
-                if row:
-                    trakt_id = row[0]
-        else:
-            with db_connect(tvshows_static_db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT show_trakt_id FROM shows WHERE show_tmdb_id = ?", (tmdb_id,))
-                row = cursor.fetchone()
-                if row:
-                    trakt_id = row[0]
-    except Exception as e:
-        log(f"[Orac] Error getting trakt_id for tmdb_id {tmdb_id}: {e}", level=LOGERROR)
-
-    trakt_id_str = str(trakt_id) if trakt_id else '0'
+    trakt_id_str = _lookup_trakt_id_str(norm_type, tmdb_id, movies_static_db_path, tvshows_static_db_path)
 
     # Step 2: Get all personal lists that contain this item (matched by tmdb_id or trakt_id)
     formatted_lists = []
@@ -263,11 +257,12 @@ def get_remove_options(db_path, item_type, tmdb_id, movies_static_db_path, tvsho
         with db_connect(db_path) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
+            media_col = "media_type" if _lists_has_column(cursor, "media_type") else "NULL AS media_type"
 
-            cursor.execute("""
-                SELECT list_id, name, user, slug, source, item_count_movies + item_count_shows AS item_count
+            cursor.execute(f"""
+                SELECT list_id, name, user, slug, source, {media_col}, item_count_movies + item_count_shows AS item_count
                 FROM lists
-                WHERE owned_by_user = true AND list_id IN (
+                WHERE owned_by_user = 1 AND list_id IN (
                     SELECT list_id FROM list_items
                     WHERE media_type = ? AND (tmdb_id = ? OR (? != '0' AND trakt_id = ?))
                 )
@@ -285,14 +280,18 @@ def get_remove_options(db_path, item_type, tmdb_id, movies_static_db_path, tvsho
 def update_list_library_status(params, db_path, ext_indexes_db_path=None):
     user = params.get('user')
     slug = params.get('slug')
+    source = params.get('source')
     update = params.get('update')
-    if not slug or not user or update is None:
+    list_id = params.get('list_id') or None
+    list_name = params.get('list_name')
+
+    if (not list_id and (not slug or not user)) or update is None:
         log("[Orac] Missing parameters for update_list_library_status.", level=LOGERROR)
         return False
     
     add_to_library = 1 if update == 'Add' else 0
 
-    if ext_indexes_db_path:
+    if ext_indexes_db_path and slug:
         try:
             with db_connect(ext_indexes_db_path) as ext_conn:
                 ext_cursor = ext_conn.cursor()
@@ -303,48 +302,75 @@ def update_list_library_status(params, db_path, ext_indexes_db_path=None):
     
     # Always resolve list_id from DB because we moved to a Source:Type:Identifier schema
     # and we can't reconstruct it reliably from just user + slug.
-    list_id = params.get('list_id')
-    list_name = params.get('list_name')
-    
+    def _pick_row(rows):
+        if not rows:
+            return None
+        if len(rows) == 1:
+            return rows[0][0]
+        if list_name:
+            for r_id, r_name in rows:
+                if r_name == list_name:
+                    return r_id
+            for r_id, r_name in rows:
+                if (r_name or '').lower() == list_name.lower():
+                    return r_id
+        log(f"[Orac] Ambiguous slug '{slug}' with {len(rows)} matches. Defaulting to {rows[0][0]}", level=LOGWARNING)
+        return rows[0][0]
+
+    if list_id:
+        try:
+            with db_connect(db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT list_id FROM lists WHERE list_id = ?", (list_id,))
+                if not cursor.fetchone() and not str(list_id).startswith('tmdb:index:'):
+                    list_id = None
+        except Exception as e:
+            log(f"[Orac] Error verifying list_id '{list_id}': {e}", level=LOGERROR)
+
     if not list_id:
         try:
             with db_connect(db_path) as conn:
                 cursor = conn.cursor()
+
+                # 1. Try slug + source + user (most specific)
+                if slug and source and user:
+                    cursor.execute(
+                        "SELECT list_id, name FROM lists WHERE slug = ? AND LOWER(source) = LOWER(?) AND LOWER(user) = LOWER(?)",
+                        (slug, source, user)
+                    )
+                    list_id = _pick_row(cursor.fetchall())
+
+                # 2. Try slug + user (case-insensitive)
+                if not list_id and slug and user:
+                    cursor.execute(
+                        "SELECT list_id, name FROM lists WHERE slug = ? AND LOWER(user) = LOWER(?)",
+                        (slug, user)
+                    )
+                    list_id = _pick_row(cursor.fetchall())
+
+                # 3. Try slug + source
+                if not list_id and slug and source:
+                    cursor.execute(
+                        "SELECT list_id, name FROM lists WHERE slug = ? AND LOWER(source) = LOWER(?)",
+                        (slug, source)
+                    )
+                    list_id = _pick_row(cursor.fetchall())
+
+                # 4. Try exact slug match (disambiguated by name if needed)
+                if not list_id and slug:
+                    cursor.execute("SELECT list_id, name FROM lists WHERE slug = ?", (slug,))
+                    list_id = _pick_row(cursor.fetchall())
                 
-                # 1. Try exact slug match
-                cursor.execute("SELECT list_id, name FROM lists WHERE slug = ?", (slug,))
-                rows = cursor.fetchall()
-                
-                if len(rows) == 1:
-                    list_id = rows[0][0]
-                elif len(rows) > 1:
-                    # Collision (e.g. Watchlist). Disambiguate by name if possible.
-                    if list_name:
-                        for r_id, r_name in rows:
-                            if r_name == list_name:
-                                list_id = r_id
-                                break
-                        # If no name match, default to first (Trakt usually)
-                        if not list_id:
-                            log(f"[Orac] Ambiguous slug '{slug}' and no name match for '{list_name}'. Defaulting to {rows[0][0]}", level=LOGWARNING)
-                            list_id = rows[0][0]
-                    else:
-                        list_id = rows[0][0]
-                
-                # 2. Try calculated slug (for external indexes or rough matches) if no match yet
-                if not list_id:
+                # 5. Try calculated slug (for external indexes or rough matches) if no match yet
+                if not list_id and slug:
                     simple_slug = slug.lower().replace(' ', '-')
-                    cursor.execute("SELECT list_id FROM lists WHERE slug = ?", (simple_slug,))
-                    row = cursor.fetchone()
-                    if row:
-                        list_id = row[0]
+                    cursor.execute("SELECT list_id, name FROM lists WHERE slug = ?", (simple_slug,))
+                    list_id = _pick_row(cursor.fetchall())
                 
-                # 3. Try name match (case-insensitive)
-                if not list_id:
-                    cursor.execute("SELECT list_id FROM lists WHERE name = ? COLLATE NOCASE", (slug,))
-                    row = cursor.fetchone()
-                    if row:
-                        list_id = row[0]
+                # 6. Try name match (case-insensitive)
+                if not list_id and slug:
+                    cursor.execute("SELECT list_id, name FROM lists WHERE name = ? COLLATE NOCASE", (slug,))
+                    list_id = _pick_row(cursor.fetchall())
 
         except Exception as e:
             log(f"[Orac] Error resolving list_id for slug '{slug}': {e}", level=LOGERROR)

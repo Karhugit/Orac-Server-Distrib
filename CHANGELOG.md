@@ -4,6 +4,13 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.5.10] - 2026-11-22
+
+### Added
+- **Unified Multi-Service Debrid / Cloud API (`cloud_handler.py`, `http_server.py`)** — Added `/api/debrid/services` and `/api/debrid/{service}/{cloud,downloads,unrestrict,delete,account_info}` endpoints covering Real-Debrid, Premiumize.me, TorBox, AllDebrid, Offcloud, EasyDebrid, and Easynews for Liberator 2's My Services view.
+- **TMDb Person Proxy Endpoints (`http_server.py`)** — Added `GET /person/search` and `GET /person/{person_id}` using Orac's TMDb handler so clients require zero API keys.
+- **Opt-In Local Media Scraping (`scrape_handler.py`)** — Added `use_local=true` query parameter on `/scrape` to scan Orac local folders concurrently and prepend local streamable results.
+
 ## [1.5.9] - 2026-11-16
 
 ### Added

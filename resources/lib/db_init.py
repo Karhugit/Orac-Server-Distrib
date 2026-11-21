@@ -421,6 +421,19 @@ def init_dynamic_tvshows_db(db_path=None, conn=None):
         if close_conn and conn:
             conn.close()
 
+def ensure_lists_media_type_column(conn):
+    """Idempotently ensures the lists table has the media_type column."""
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA table_info(lists)")
+    lists_columns = {row[1] for row in cursor.fetchall()}
+    if not lists_columns:
+        return False
+    if 'media_type' not in lists_columns:
+        log("[Orac] Migrating lists table: adding media_type column...", level=LOGINFO)
+        cursor.execute("ALTER TABLE lists ADD COLUMN media_type TEXT")
+    return True
+
+
 def init_lists_db(db_path=None, conn=None):
     close_conn = False
     if conn is None:
@@ -442,9 +455,11 @@ def init_lists_db(db_path=None, conn=None):
                 last_checked TEXT,
                 item_count_movies INTEGER,
                 item_count_shows INTEGER,
-                add_to_library BOOLEAN DEFAULT false
+                add_to_library BOOLEAN DEFAULT false,
+                media_type TEXT
                 )
         """)
+        ensure_lists_media_type_column(conn)
 
         # Check if list_items table exists and needs migration
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='list_items'")

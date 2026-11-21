@@ -674,6 +674,7 @@ async def sync_single_list_items(
             from resources.lib.simkl_list_sync import (
                 fetch_simkl_plantowatch,
                 fetch_simkl_custom_list_items,
+                normalize_simkl_media_type,
             )
             from .config_handler import get_config_value
             simkl_user = (get_config_value("simkl.user", config_db_path) if config_db_path else None) or list_user or "simkl_user"
@@ -689,6 +690,7 @@ async def sync_single_list_items(
                         "item_count": simkl_data["counts"],
                         "user": {"ids": {"slug": simkl_user}},
                         "source": "simkl",
+                        "owned_by_user": True,
                         "list_id": list_id
                     }
                     await run_list_sync(
@@ -700,7 +702,8 @@ async def sync_single_list_items(
             elif str(list_id).startswith("simkl:custom:"):
                 simkl_lid = str(list_id).replace("simkl:custom:", "")
                 list_data = fetch_simkl_custom_list_items(config_db_path, simkl_lid, limit=500, tmdb_handler=tmdb_handler)
-                if list_data and "items" in list_data:
+                if list_data and not list_data.get("error") and "items" in list_data:
+                    norm_mt = normalize_simkl_media_type((list_data.get("meta") or {}).get("media_type"))
                     list_meta = {
                         "ids": {"slug": slug, "simkl": simkl_lid},
                         "name": list_name,
@@ -709,7 +712,8 @@ async def sync_single_list_items(
                         "item_count": list_data["counts"],
                         "user": {"ids": {"slug": simkl_user}},
                         "source": "simkl",
-                        "owned_by_user": True,
+                        "owned_by_user": owned_by_user,
+                        "media_type": norm_mt,
                         "list_id": list_id
                     }
                     await run_list_sync(
@@ -732,17 +736,21 @@ async def sync_single_list_items(
             if api_key:
                 if list_id == "mdblist:watchlist":
                     raw_items = await asyncio.to_thread(fetch_mdblist_watchlist_items, api_key)
+                elif str(list_id).startswith("mdblist:external:"):
+                    numeric_id = str(list_id).replace("mdblist:external:", "", 1)
+                    raw_items = await asyncio.to_thread(fetch_mdblist_list_items, numeric_id, api_key, True)
                 else:
-                    numeric_id = str(list_id).replace("mdblist:", "")
-                    raw_items = await asyncio.to_thread(fetch_mdblist_list_items, numeric_id, api_key)
-                normalised = _normalise_mdblist_items(raw_items)
-                await asyncio.to_thread(
-                    _sync_items_to_list_items,
-                    list_id, normalised, lists_db_path,
-                    movies_static_db_path, movies_dynamic_db_path,
-                    tvshows_static_db_path, tvshows_dynamic_db_path,
-                    trakt_update_queue_path, trakt_handler, tmdb_handler
-                )
+                    numeric_id = str(list_id).replace("mdblist:", "", 1)
+                    raw_items = await asyncio.to_thread(fetch_mdblist_list_items, numeric_id, api_key, False)
+                if raw_items is not None:
+                    normalised = _normalise_mdblist_items(raw_items)
+                    await asyncio.to_thread(
+                        _sync_items_to_list_items,
+                        list_id, normalised, lists_db_path,
+                        movies_static_db_path, movies_dynamic_db_path,
+                        tvshows_static_db_path, tvshows_dynamic_db_path,
+                        trakt_update_queue_path, trakt_handler, tmdb_handler
+                    )
 
         # 6. PunchPlay Lists
         elif source == "punchplay" or str(list_id).startswith("punchplay:"):

@@ -25,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from resources.lib.log_utils import log, LOGERROR, LOGDEBUG, LOGINFO, LOGWARNING
 from resources.lib.sync_trakt_with_db import sync_trakt_list_metadata
 from resources.lib.lists_handler import get_my_lists, get_generic_lists, get_add_options, get_remove_options, get_all_lists, update_list_library_status, delete_list_locally
-from resources.lib.list_handler import handle_list_request, add_to_list, remove_from_list
+from resources.lib.list_handler import handle_list_request, add_to_list, remove_from_list, get_web_list_items
 from resources.lib.reload_handler import clear_databases
 from resources.lib.queue_worker import UpdateQueueWorker
 from resources.lib.trakt_maintenance_worker import TraktMaintenanceWorker
@@ -175,7 +175,8 @@ def app_factory(
         trakt_queue_worker = UpdateQueueWorker(
             application.state.trakt_update_queue_path, application.state.tvshows_static_db_path,
             application.state.trakt_handler, application.state.tmdb_handler, application.state.db_manager,
-            application.state.config_db_path, application.state.movies_dynamic_db_path, application.state.tvshows_dynamic_db_path
+            application.state.config_db_path, application.state.movies_dynamic_db_path, application.state.tvshows_dynamic_db_path,
+            lists_db_path=application.state.lists_db_path,
         )
         application.state.trakt_queue_worker = trakt_queue_worker
         trakt_queue_worker.start()
@@ -684,6 +685,8 @@ def app_factory(
         list_name = query.get("name", [None])[0]
         item_type = query.get("item_type", [None])[0]
         user = query.get("user", [None])[0] or await get_t_user(app)
+        list_id = query.get("list_id", [None])[0] or None
+        source = query.get("source", [None])[0] or None
         status, body, content_type = await handle_list_request(
             list_name, item_type, user, 
             app.state.movies_dynamic_db_path, app.state.movies_static_db_path, 
@@ -691,7 +694,10 @@ def app_factory(
             app.state.lists_db_path,
             trakt_handler=app.state.trakt_handler,
             tmdb_handler=app.state.tmdb_handler,
-            ext_indexes_db_path=app.state.ext_indexes_db_path
+            ext_indexes_db_path=app.state.ext_indexes_db_path,
+            config_db_path=app.state.config_db_path,
+            requested_list_id=list_id,
+            requested_source=source,
         )
         return send_safe(status, body, content_type)
 
@@ -1072,6 +1078,48 @@ def app_factory(
             except Exception:
                 pass
         return JSONResponse(status_code=200, content={'success': True, 'reviews': reviews})
+
+    def _resolve_tmdb_handler():
+        if app.state.tmdb_handler:
+            return app.state.tmdb_handler
+        try:
+            from resources.lib.tmdb_handler import TMDbAPI
+            from resources.lib.config_handler import get_config_value
+            api_key = get_config_value('tmdb_api_key', app.state.config_db_path)
+            if api_key:
+                return TMDbAPI(api_key=api_key, static_db_path=app.state.movies_static_db_path)
+        except Exception as e:
+            log(f"[Orac] Error initializing TMDbAPI for person route: {e}", level=LOGWARNING)
+        return None
+
+    @app.get("/person/search")
+    async def person_search_route(request: Request):
+        query = parse_qs_fastapi(request)
+        q = (query.get('query', [None])[0] or query.get('q', [None])[0] or '').strip()
+        if not q:
+            return JSONResponse(status_code=400, content={'success': False, 'error': 'Missing query'})
+        try:
+            page = int(query.get('page', ['1'])[0])
+        except Exception:
+            page = 1
+        handler = _resolve_tmdb_handler()
+        if not handler:
+            return JSONResponse(status_code=503, content={'success': False, 'error': 'TMDB API key not configured in Orac'})
+        data = handler._get("/search/person", params={"query": q, "language": "en", "page": page})
+        return JSONResponse(status_code=200, content=data or {"results": []})
+
+    @app.get("/person/{person_id}")
+    async def person_details_route(person_id: int):
+        handler = _resolve_tmdb_handler()
+        if not handler:
+            return JSONResponse(status_code=503, content={'success': False, 'error': 'TMDB API key not configured in Orac'})
+        data = handler._get(
+            f"/person/{person_id}",
+            params={"language": "en", "append_to_response": "external_ids,combined_credits"}
+        )
+        if not data:
+            return JSONResponse(status_code=404, content={'success': False, 'error': 'Person not found'})
+        return JSONResponse(status_code=200, content=data)
 
     @app.get("/discover/{item_type}")
     async def discover_route(item_type: str, request: Request):
@@ -2608,6 +2656,114 @@ def app_factory(
             log(f"[Premiumize Cloud] Error fetching item/listall: {e}", level=LOGERROR)
             return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
+    # Unified Multi-Service Debrid / Cloud Endpoints (My Services)
+    @app.get("/api/debrid/services")
+    async def debrid_services_api():
+        from resources.lib.cloud_handler import get_configured_services
+        try:
+            services = await asyncio.to_thread(get_configured_services, app.state.config_db_path)
+            return JSONResponse(status_code=200, content={"status": "success", "services": services})
+        except Exception as e:
+            log(f"[Debrid Cloud] Error listing services: {e}", level=LOGERROR)
+            return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    @app.get("/api/debrid/{service}/cloud")
+    async def debrid_cloud_list_api(service: str, folder_id: Optional[str] = None):
+        from resources.lib import cloud_handler as ch
+        svc = service.lower()
+        if svc == "realdebrid":
+            status, payload = await asyncio.to_thread(ch.rd_cloud, app.state.config_db_path)
+        elif svc == "torbox":
+            status, payload = await asyncio.to_thread(ch.tb_cloud, app.state.config_db_path)
+        elif svc == "alldebrid":
+            status, payload = await asyncio.to_thread(ch.ad_cloud, app.state.config_db_path)
+        elif svc == "offcloud":
+            status, payload = await asyncio.to_thread(ch.oc_cloud, app.state.config_db_path)
+        else:
+            return JSONResponse(status_code=404, content={"status": "error", "message": f"Cloud listing not supported for {service}"})
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.get("/api/debrid/{service}/cloud/{folder_id}")
+    async def debrid_cloud_folder_api(service: str, folder_id: str, media_type: Optional[str] = "torrent"):
+        from resources.lib import cloud_handler as ch
+        svc = service.lower()
+        if svc == "realdebrid":
+            status, payload = await asyncio.to_thread(ch.rd_cloud_folder, folder_id, app.state.config_db_path)
+        elif svc == "torbox":
+            status, payload = await asyncio.to_thread(ch.tb_cloud_folder, folder_id, media_type or "torrent", app.state.config_db_path)
+        elif svc == "alldebrid":
+            status, payload = await asyncio.to_thread(ch.ad_cloud_folder, folder_id, app.state.config_db_path)
+        elif svc == "offcloud":
+            status, payload = await asyncio.to_thread(ch.oc_cloud_folder, folder_id, app.state.config_db_path)
+        else:
+            return JSONResponse(status_code=404, content={"status": "error", "message": f"Cloud browse not supported for {service}"})
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.get("/api/debrid/{service}/downloads")
+    async def debrid_downloads_api(service: str):
+        from resources.lib import cloud_handler as ch
+        svc = service.lower()
+        if svc == "realdebrid":
+            status, payload = await asyncio.to_thread(ch.rd_downloads, app.state.config_db_path)
+        else:
+            return JSONResponse(status_code=404, content={"status": "error", "message": f"Downloads history not supported for {service}"})
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/api/debrid/{service}/unrestrict")
+    async def debrid_unrestrict_api(service: str, request: Request):
+        from resources.lib import cloud_handler as ch
+        svc = service.lower()
+        body = await request.json()
+        if svc == "realdebrid":
+            status, payload = await asyncio.to_thread(ch.rd_unrestrict, body.get("link", ""), app.state.config_db_path)
+        elif svc == "torbox":
+            status, payload = await asyncio.to_thread(
+                ch.tb_unrestrict, body.get("folder_id", ""), body.get("file_id", ""), body.get("media_type", "torrent"), app.state.config_db_path
+            )
+        elif svc == "alldebrid":
+            status, payload = await asyncio.to_thread(ch.ad_unrestrict, body.get("link", ""), app.state.config_db_path)
+        else:
+            return JSONResponse(status_code=404, content={"status": "error", "message": f"Unrestrict not supported for {service}"})
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/api/debrid/{service}/delete")
+    async def debrid_delete_api(service: str, request: Request):
+        from resources.lib import cloud_handler as ch
+        svc = service.lower()
+        body = await request.json()
+        item_id = body.get("id") or body.get("folder_id") or ""
+        if svc == "realdebrid":
+            status, payload = await asyncio.to_thread(ch.rd_delete, item_id, body.get("item_type", "torrent"), app.state.config_db_path)
+        elif svc == "torbox":
+            status, payload = await asyncio.to_thread(ch.tb_delete, item_id, body.get("media_type", "torrent"), app.state.config_db_path)
+        elif svc == "alldebrid":
+            status, payload = await asyncio.to_thread(ch.ad_delete, item_id, app.state.config_db_path)
+        elif svc == "offcloud":
+            status, payload = await asyncio.to_thread(ch.oc_delete, item_id, app.state.config_db_path)
+        else:
+            return JSONResponse(status_code=404, content={"status": "error", "message": f"Delete not supported for {service}"})
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.get("/api/debrid/{service}/account_info")
+    async def debrid_account_info_api(service: str):
+        from resources.lib import cloud_handler as ch
+        svc = service.lower()
+        if svc == "realdebrid":
+            status, payload = await asyncio.to_thread(ch.rd_account_info, app.state.config_db_path)
+        elif svc == "torbox":
+            status, payload = await asyncio.to_thread(ch.tb_account_info, app.state.config_db_path)
+        elif svc == "alldebrid":
+            status, payload = await asyncio.to_thread(ch.ad_account_info, app.state.config_db_path)
+        elif svc == "offcloud":
+            status, payload = await asyncio.to_thread(ch.oc_account_info, app.state.config_db_path)
+        elif svc == "easydebrid":
+            status, payload = await asyncio.to_thread(ch.ed_account_info, app.state.config_db_path)
+        elif svc == "easynews":
+            status, payload = await asyncio.to_thread(ch.en_account_info, app.state.config_db_path)
+        else:
+            return JSONResponse(status_code=404, content={"status": "error", "message": f"Account info not supported for {service}"})
+        return JSONResponse(status_code=status, content=payload)
+
     @app.post("/api/web/platforms/tmdb/start_auth")
     async def web_tmdb_start_auth_api():
         try:
@@ -2836,130 +2992,19 @@ def app_factory(
     @app.get("/api/web/list_items")
     async def web_list_items_api(list_id: str):
         try:
-            items = []
-            with db_connect(app.state.lists_db_path) as conn:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.cursor()
-                cursor.execute("""
-                    SELECT media_type, tmdb_id, trakt_id 
-                    FROM list_items 
-                    WHERE list_id = ?
-                    ORDER BY id ASC
-                """, (list_id,))
-                list_rows = [dict(r) for r in cursor.fetchall()]
-
-            # Fetch details from static DBs
-            movies_conn = db_connect(app.state.movies_static_db_path)
-            movies_conn.row_factory = sqlite3.Row
-            movies_cur = movies_conn.cursor()
-
-            tvshows_conn = db_connect(app.state.tvshows_static_db_path)
-            tvshows_conn.row_factory = sqlite3.Row
-            tvshows_cur = tvshows_conn.cursor()
-
-            try:
-                for row in list_rows:
-                    media_type = row["media_type"]
-                    tmdb_id = row["tmdb_id"]
-                    trakt_id = row["trakt_id"]
-
-                    item_details = {
-                        "media_type": media_type,
-                        "tmdb_id": tmdb_id,
-                        "trakt_id": trakt_id,
-                        "title": "Unknown",
-                        "year": 0,
-                        "poster_path": None,
-                        "rating": 0.0,
-                        "overview": ""
-                    }
-
-                    if media_type == "movie":
-                        if tmdb_id:
-                            movies_cur.execute("""
-                                SELECT title, year, poster_path, rating, overview 
-                                FROM movies 
-                                WHERE tmdb_id = ?
-                            """, (tmdb_id,))
-                        elif trakt_id:
-                            movies_cur.execute("""
-                                SELECT title, year, poster_path, rating, overview 
-                                FROM movies 
-                                WHERE trakt_id = ?
-                            """, (trakt_id,))
-                        else:
-                            movies_cur.execute("SELECT 1 WHERE 0")
-                        
-                        m_row = movies_cur.fetchone()
-                        if m_row:
-                            from resources.lib.formatting_utils import format_image_url
-                            item_details.update({
-                                "title": m_row["title"],
-                                "year": m_row["year"],
-                                "poster_path": format_image_url(m_row["poster_path"], "w780", app.state.tmdb_handler),
-                                "rating": m_row["rating"] or 0.0,
-                                "overview": m_row["overview"] or ""
-                            })
-                        elif tmdb_id and app.state.tmdb_handler:
-                            try:
-                                tmdb_data = app.state.tmdb_handler.get_movie_details(int(tmdb_id))
-                                if tmdb_data:
-                                    from resources.lib.formatting_utils import format_image_url
-                                    item_details.update({
-                                        "title": tmdb_data.get("title") or "Unknown",
-                                        "year": int((tmdb_data.get("release_date") or "0")[:4]) if tmdb_data.get("release_date") else 0,
-                                        "poster_path": format_image_url(tmdb_data.get("poster_path"), "w780", app.state.tmdb_handler),
-                                        "rating": tmdb_data.get("vote_average") or 0.0,
-                                        "overview": tmdb_data.get("overview") or ""
-                                    })
-                            except Exception:
-                                pass
-                    elif media_type == "show":
-                        if tmdb_id:
-                            tvshows_cur.execute("""
-                                SELECT title, year, poster_path, rating, overview 
-                                FROM shows 
-                                WHERE show_tmdb_id = ?
-                            """, (tmdb_id,))
-                        elif trakt_id:
-                            tvshows_cur.execute("""
-                                SELECT title, year, poster_path, rating, overview 
-                                FROM shows 
-                                WHERE show_trakt_id = ?
-                            """, (trakt_id,))
-                        else:
-                            tvshows_cur.execute("SELECT 1 WHERE 0")
-                        
-                        s_row = tvshows_cur.fetchone()
-                        if s_row:
-                            from resources.lib.formatting_utils import format_image_url
-                            item_details.update({
-                                "title": s_row["title"],
-                                "year": s_row["year"],
-                                "poster_path": format_image_url(s_row["poster_path"], "w780", app.state.tmdb_handler),
-                                "rating": s_row["rating"] or 0.0,
-                                "overview": s_row["overview"] or ""
-                            })
-                        elif tmdb_id and app.state.tmdb_handler:
-                            try:
-                                tmdb_data = app.state.tmdb_handler.get_show_details(int(tmdb_id))
-                                if tmdb_data:
-                                    from resources.lib.formatting_utils import format_image_url
-                                    item_details.update({
-                                        "title": tmdb_data.get("name") or "Unknown",
-                                        "year": int((tmdb_data.get("first_air_date") or "0")[:4]) if tmdb_data.get("first_air_date") else 0,
-                                        "poster_path": format_image_url(tmdb_data.get("poster_path"), "w780", app.state.tmdb_handler),
-                                        "rating": tmdb_data.get("vote_average") or 0.0,
-                                        "overview": tmdb_data.get("overview") or ""
-                                    })
-                            except Exception:
-                                pass
-                    items.append(item_details)
-            finally:
-                movies_conn.close()
-                tvshows_conn.close()
-
-            return JSONResponse(status_code=200, content={"success": True, "items": items})
+            result = await get_web_list_items(
+                list_id,
+                app.state.lists_db_path,
+                app.state.movies_static_db_path,
+                app.state.movies_dynamic_db_path,
+                app.state.tvshows_static_db_path,
+                app.state.tvshows_dynamic_db_path,
+                trakt_handler=app.state.trakt_handler,
+                tmdb_handler=app.state.tmdb_handler,
+                ext_indexes_db_path=app.state.ext_indexes_db_path,
+                config_db_path=app.state.config_db_path,
+            )
+            return JSONResponse(status_code=200, content={"success": True, **result})
         except Exception as e:
             log(f"Error fetching list items for {list_id}: {e}", level=LOGERROR)
             return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
@@ -3033,6 +3078,51 @@ def app_factory(
             if not list_id or not media_type or (not trakt_id and not tmdb_id):
                 return JSONResponse(status_code=400, content={"success": False, "error": "Missing required fields"})
 
+            list_row = None
+            with db_connect(app.state.lists_db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT list_id, source, user, slug, name, owned_by_user FROM lists WHERE list_id = ?",
+                    (list_id,)
+                )
+                fetched = cur.fetchone()
+                if fetched:
+                    list_row = dict(fetched)
+
+            src = str(list_row.get("source") or "").lower() if list_row else ""
+            if (
+                list_row
+                and bool(list_row.get("owned_by_user"))
+                and src in ("trakt", "tmdb", "simkl")
+                and tmdb_id
+            ):
+                norm_item_type = "movie" if str(media_type).lower() == "movie" else "tvshow"
+                rm_payload = {
+                    "list_id": [list_id],
+                    "list_name": [list_row.get("name") or list_row.get("slug") or list_id],
+                    "user": [list_row.get("user") or src],
+                    "slug": [list_row.get("slug") or ""],
+                    "tmdb_id": [str(tmdb_id)],
+                    "item_type": [norm_item_type],
+                    "source": [src],
+                }
+                result = remove_from_list(
+                    rm_payload,
+                    app.state.trakt_handler,
+                    app.state.tmdb_handler,
+                    app.state.lists_db_path,
+                    app.state.movies_static_db_path,
+                    app.state.tvshows_static_db_path,
+                    app.state.trakt_update_queue_path,
+                )
+                if result.get("status") == "success":
+                    worker = getattr(app.state, "trakt_queue_worker", None)
+                    if worker:
+                        worker.trigger_queue_flush()
+                    return JSONResponse(status_code=200, content={"success": True})
+                return JSONResponse(status_code=400, content={"success": False, "error": result.get("message", "Failed to remove item")})
+
             with db_connect(app.state.lists_db_path) as conn:
                 cursor = conn.cursor()
                 if trakt_id and tmdb_id:
@@ -3050,6 +3140,11 @@ def app_factory(
                         DELETE FROM list_items 
                         WHERE list_id = ? AND media_type = ? AND tmdb_id = ?
                     """, (list_id, media_type, str(tmdb_id)))
+                if cursor.rowcount > 0:
+                    if str(media_type).lower() == "movie":
+                        cursor.execute("UPDATE lists SET item_count_movies = item_count_movies - 1 WHERE list_id = ? AND item_count_movies > 0", (list_id,))
+                    else:
+                        cursor.execute("UPDATE lists SET item_count_shows = item_count_shows - 1 WHERE list_id = ? AND item_count_shows > 0", (list_id,))
                 conn.commit()
 
             return JSONResponse(status_code=200, content={"success": True})
@@ -3731,12 +3826,20 @@ def app_factory(
     async def p_add_to_list(request: Request):
         query = parse_qs_fastapi(request)
         result = add_to_list(query, app.state.trakt_handler, app.state.tmdb_handler, app.state.lists_db_path, app.state.movies_static_db_path, app.state.tvshows_static_db_path, app.state.trakt_update_queue_path, movies_dynamic_db_path=app.state.movies_dynamic_db_path)
+        if result.get("status") == "success":
+            worker = getattr(app.state, "trakt_queue_worker", None)
+            if worker:
+                worker.trigger_queue_flush()
         return JSONResponse(status_code=200 if result.get("status") == "success" else 400, content=result)
 
     @app.put("/remove_from_list")
     async def p_rm_from_list(request: Request):
         query = parse_qs_fastapi(request)
         result = remove_from_list(query, app.state.trakt_handler, app.state.tmdb_handler, app.state.lists_db_path, app.state.movies_static_db_path, app.state.tvshows_static_db_path, app.state.trakt_update_queue_path)
+        if result.get("status") == "success":
+            worker = getattr(app.state, "trakt_queue_worker", None)
+            if worker:
+                worker.trigger_queue_flush()
         return JSONResponse(status_code=200 if result.get("status") == "success" else 400, content=result)
 
     @app.put("/update_trakt_tokens")

@@ -1,4 +1,6 @@
 import asyncio
+import os
+from urllib.parse import quote
 from resources.lib.db_utils import db_connect
 import json
 import sqlite3
@@ -22,6 +24,7 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
     strict_dedupe = query.get("strict_dedupe", ["false"])[0].lower() == 'true'
     orac_scraping_pref = query.get("orac_scraping", ["true"])[0].lower() == 'true'
     check_debrid_pref = query.get("check_debrid", ["true"])[0].lower() == 'true'
+    use_local = query.get("use_local", ["false"])[0].lower() == 'true'
 
     if anime_service is None:
         try:
@@ -400,6 +403,26 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
         from resources.lib.easynews_client import search_easynews
         easynews_task = asyncio.create_task(asyncio.to_thread(search_easynews, scrape_data, cfg, 8.0))
 
+    # Launch concurrent local folder scan task if requested by client
+    local_task = None
+    if use_local and config_db_path:
+        from resources.lib.local_folders_handler import scan_local_media_folders
+        local_title = (
+            scrape_data.get('title') if item_type == 'movie'
+            else (scrape_data.get('tvshowtitle') or scrape_data.get('title'))
+        ) or ''
+        local_task = asyncio.create_task(asyncio.to_thread(
+            scan_local_media_folders,
+            config_db_path=config_db_path,
+            folder_id='all',
+            media_type='movie' if item_type == 'movie' else 'show',
+            title=local_title,
+            year=scrape_data.get('year'),
+            season=scrape_data.get('season'),
+            episode=scrape_data.get('episode'),
+            aliases=scrape_data.get('aliases'),
+        ))
+
     # Extract names for the stats keys
     primary_names = [p['name'] for p in primary_providers]
     log(f"[ScrapeHandler] Primary scrapers (top {len(primary_names)}): {primary_names}", level=LOGINFO)
@@ -483,7 +506,37 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
             extra_direct_results=easynews_results,
             pre_resolve_top=True
         )
-    
+
+    if local_task:
+        local_results = []
+        try:
+            raw_local = await local_task or []
+            for rec in raw_local:
+                fpath = rec.get('path') or ''
+                if not fpath:
+                    continue
+                fname = rec.get('name') or os.path.basename(fpath)
+                size_gb = float(rec.get('size_gb') or round((rec.get('size') or 0) / (1024 ** 3), 2))
+                local_results.append({
+                    'name': fname,
+                    'display_name': fname,
+                    'quality': rec.get('quality') or 'SD',
+                    'size': size_gb,
+                    'size_label': f'{size_gb:.2f} GB' if size_gb > 0 else 'N/A',
+                    'extraInfo': rec.get('extraInfo') or 'LOCAL',
+                    'provider': 'orac_local',
+                    'debrid': 'local',
+                    'cache_provider': 'Orac Local',
+                    'scrape_provider': 'folders',
+                    'is_local': True,
+                    'local_path': fpath,
+                    'url': f'/api/local_folders/stream?file={quote(fpath)}',
+                })
+        except Exception as e:
+            log(f"[ScrapeHandler] Error in local folder scan: {e}", level=LOGERROR)
+        if local_results:
+            final_results = local_results + final_results
+
     if results_limit > 0:
         final_results = final_results[:results_limit]
 

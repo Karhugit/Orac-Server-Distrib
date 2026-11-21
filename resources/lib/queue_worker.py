@@ -2,17 +2,21 @@ import sqlite3
 from resources.lib.db_utils import db_connect
 import json
 import time
-from resources.lib.log_utils import log, LOGERROR, LOGDEBUG, LOGINFO
+from resources.lib.log_utils import log, LOGERROR, LOGDEBUG, LOGINFO, LOGWARNING
 from datetime import datetime
-from threading import Thread, Event
+from threading import Thread, Event, Lock
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from resources.lib.trakt_utils import unlike_trakt_list
 from resources.lib.config_handler import get_config_value
 
 
+class RetryableQueueError(Exception):
+    """Raised when a queue item failed transiently and should be retried."""
+
+
 class UpdateQueueWorker:
-    def __init__(self, update_queue_path, tvshows_static_db_path, trakt_auth, tmdb_handler, db_manager, config_db_path, movies_dynamic_db_path=None, tvshows_dynamic_db_path=None, interval=300, provider_sync_interval=3600):
+    def __init__(self, update_queue_path, tvshows_static_db_path, trakt_auth, tmdb_handler, db_manager, config_db_path, movies_dynamic_db_path=None, tvshows_dynamic_db_path=None, interval=300, provider_sync_interval=3600, lists_db_path=None):
         self.db = update_queue_path
         self.tvshows_static_db = tvshows_static_db_path
         self.trakt_auth = trakt_auth
@@ -21,6 +25,7 @@ class UpdateQueueWorker:
         self.config_db_path = config_db_path
         self.movies_dynamic_db_path = movies_dynamic_db_path
         self.tvshows_dynamic_db_path = tvshows_dynamic_db_path
+        self.lists_db_path = lists_db_path
         self.interval = interval  # in seconds
         self.provider_sync_interval = provider_sync_interval  # in seconds (default: 1 hour)
         self._last_provider_sync = time.time()
@@ -29,6 +34,10 @@ class UpdateQueueWorker:
         self._pause_event = Event()
         self._pause_event.set()  # Start in "running" state
         self._thread = None
+        self._queue_lock = Lock()
+        self._flush_state_lock = Lock()
+        self._flush_requested = False
+        self._flush_thread_active = False
 
     def start(self):
         if self._thread is None or not self._thread.is_alive():
@@ -82,55 +91,86 @@ class UpdateQueueWorker:
                  bulk_sync_dropped(self.tvshows_static_db, self.trakt_auth, self.config_db_path)
              except Exception as e:
                  log(f"[Queue] Error running bulk dropped sync in processor: {e}", level=LOGERROR)
-                 
-        conn = self.db_manager.get_connection(self.db)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM update_queue WHERE status = 'pending' OR status = 'retry' ORDER BY priority, created_at ASC")
-        rows = cursor.fetchall()
-        conn.close()
 
-        if not rows:
-            # log("[Queue] No pending updates.")
-            return
+        self.process_pending_queue_items()
 
-        def handle_row(row_data):
-            row = dict(row_data)
-            row['payload'] = json.loads(row['payload']) if row['payload'] else {}
-            provider = (row.get('provider') or row['payload'].get('source') or 'trakt').lower()
-            update_type = row.get('update_type') or row['payload'].get('update_type')
+    def trigger_queue_flush(self):
+        """Triggers an immediate non-blocking flush of pending update_queue items."""
+        with self._flush_state_lock:
+            self._flush_requested = True
+            if self._flush_thread_active:
+                return
+            self._flush_thread_active = True
 
-            if row['status'] == 'retry':
-                number_of_attempts = row.get('attempts', 0) + 1
-                if number_of_attempts > 3:
-                    log(f"[Queue] Max retry attempts reached for row {row['id']}. Marking as failed.")
-                    self._mark_status(row['id'], 'failed')
-                    return
-            self._mark_status(row['id'], 'processing')
+        def _flush_loop():
             try:
-                if provider == 'tmdb':
-                    self.process_tmdb_update(row, update_type)
-                elif provider == 'simkl':
-                    self.process_simkl_update(row, update_type)
-                elif provider == 'mdblist':
-                    self.process_mdblist_update(row, update_type)
-                elif provider == 'punchplay':
-                    self.process_punchplay_update(row, update_type)
-                else:
-                    self.process_trakt_update(row, update_type)
-
-                self._mark_status(row['id'], 'done')
+                while True:
+                    with self._flush_state_lock:
+                        if not self._flush_requested:
+                            self._flush_thread_active = False
+                            return
+                        self._flush_requested = False
+                    self.process_pending_queue_items()
             except Exception as e:
-                log(f"[Queue] Error processing row {row['id']}: {e}", level=LOGERROR)
-                self._mark_status(row['id'], 'failed')
+                log(f"[Queue] Error in flush thread: {e}", level=LOGERROR)
+                with self._flush_state_lock:
+                    self._flush_thread_active = False
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = [executor.submit(handle_row, row) for row in rows]
-            for future in as_completed(futures):
+        Thread(target=_flush_loop, daemon=True).start()
+
+    def process_pending_queue_items(self):
+        """Processes pending and retryable update_queue items under a mutual exclusion lock."""
+        with self._queue_lock:
+            conn = self.db_manager.get_connection(self.db)
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM update_queue WHERE status = 'pending' OR status = 'retry' ORDER BY priority, created_at ASC")
+            rows = cursor.fetchall()
+            conn.close()
+
+            if not rows:
+                return
+
+            def handle_row(row_data):
+                row = dict(row_data)
+                row['payload'] = json.loads(row['payload']) if row['payload'] else {}
+                provider = (row.get('provider') or row['payload'].get('source') or 'trakt').lower()
+                update_type = row.get('update_type') or row['payload'].get('update_type')
+
+                if row['status'] == 'retry':
+                    number_of_attempts = (row.get('attempts') or 0) + 1
+                    if number_of_attempts > 3:
+                        log(f"[Queue] Max retry attempts reached for row {row['id']}. Marking as failed.")
+                        self._mark_status(row['id'], 'failed')
+                        return
+                self._mark_status(row['id'], 'processing')
                 try:
-                    future.result()  # This will re-raise exceptions if any
+                    if provider == 'tmdb':
+                        self.process_tmdb_update(row, update_type)
+                    elif provider == 'simkl':
+                        self.process_simkl_update(row, update_type)
+                    elif provider == 'mdblist':
+                        self.process_mdblist_update(row, update_type)
+                    elif provider == 'punchplay':
+                        self.process_punchplay_update(row, update_type)
+                    else:
+                        self.process_trakt_update(row, update_type)
+
+                    self._mark_status(row['id'], 'done')
+                except RetryableQueueError as e:
+                    log(f"[Queue] Transient error processing row {row['id']} (will retry): {e}", level=LOGWARNING)
+                    self._mark_retry(row['id'])
                 except Exception as e:
-                    log(f"[Queue] Error in worker thread: {e}", level=LOGERROR)
+                    log(f"[Queue] Error processing row {row['id']}: {e}", level=LOGERROR)
+                    self._mark_status(row['id'], 'failed')
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(handle_row, row) for row in rows]
+                for future in as_completed(futures):
+                    try:
+                        future.result()  # This will re-raise exceptions if any
+                    except Exception as e:
+                        log(f"[Queue] Error in worker thread: {e}", level=LOGERROR)
 
     def process_trakt_update(self, row, update_type):
         if update_type == 'watched_episode':
@@ -214,7 +254,39 @@ class UpdateQueueWorker:
 
     def _mark_status(self, row_id, status):
         with self.db_manager.connection(self.db) as conn:
-            conn.execute("UPDATE update_queue SET status = ? WHERE id = ?", (status, row_id))
+            conn.execute("UPDATE update_queue SET status = ?, updated_at = strftime('%s', 'now') WHERE id = ?", (status, row_id))
+
+    def _mark_retry(self, row_id):
+        with self.db_manager.connection(self.db) as conn:
+            conn.execute(
+                "UPDATE update_queue SET status = 'retry', attempts = COALESCE(attempts, 0) + 1, updated_at = strftime('%s', 'now') WHERE id = ?",
+                (row_id,)
+            )
+
+    def _resolve_simkl_custom_list_id(self, payload):
+        """Extracts the numeric Simkl custom list ID from queue payload or lists DB."""
+        list_id = str(payload.get('list_id') or '')
+        if list_id.startswith('simkl:custom:'):
+            candidate = list_id.split('simkl:custom:', 1)[1]
+            if candidate:
+                return candidate
+        slug = payload.get('slug') or ''
+        if self.lists_db_path and slug:
+            try:
+                with db_connect(self.lists_db_path) as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "SELECT list_id FROM lists WHERE source = 'simkl' AND slug = ? AND list_id LIKE 'simkl:custom:%'",
+                        (slug,)
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        return str(row[0]).split('simkl:custom:', 1)[1]
+            except Exception as e:
+                log(f"[Queue] Error resolving Simkl custom list ID for slug '{slug}': {e}", level=LOGWARNING)
+        if str(slug).isdigit():
+            return str(slug)
+        return None
 
 
     def _update_synced_timestamp(self, provider, row, timestamp):
@@ -262,49 +334,9 @@ class UpdateQueueWorker:
                         "episodes": [{"number": episode, "watched_at": now_str}]
                     }]
                 })
-        elif update_type == 'add_to_list':
-            tmdb_id = row['payload'].get('tmdb_id')
-            raw_media_type = row['payload'].get('item_type') or row.get('media_type', 'movie')
-            media_type = 'movie' if raw_media_type in ('movie', 'movies') else 'show'
-            slug = row['payload'].get('slug') or ''
-
-            # If targeting Simkl Watchlist
-            if slug in ('simkl-watchlist', 'watchlist') or 'watchlist' in slug.lower():
-                from resources.lib.simkl_api import add_item_to_simkl_watchlist
-                success = add_item_to_simkl_watchlist(self.config_db_path, int(tmdb_id), media_type, status="plantowatch")
-                if not success:
-                    self._mark_status(row['id'], 'retry')
-                    raise Exception("Simkl add-to-list failed")
-                else:
-                    self._update_synced_timestamp('simkl', row, now_str)
-                return
-            else:
-                # Custom list: Simkl API does not support writing to custom lists yet (web-only)
-                log(f"[Queue] Simkl Custom Lists do not support API modifications yet (web-only). Item {tmdb_id} was added locally in Orac DB.", level=LOGINFO)
-                self._update_synced_timestamp('simkl', row, now_str)
-                return
-
-        elif update_type == 'remove_from_list':
-            tmdb_id = row['payload'].get('tmdb_id')
-            raw_media_type = row['payload'].get('item_type') or row.get('media_type', 'movie')
-            media_type = 'movie' if raw_media_type in ('movie', 'movies') else 'show'
-            slug = row['payload'].get('slug') or ''
-
-            # If targeting Simkl Watchlist
-            if slug in ('simkl-watchlist', 'watchlist') or 'watchlist' in slug.lower():
-                from resources.lib.simkl_api import remove_item_from_simkl_watchlist
-                success = remove_item_from_simkl_watchlist(self.config_db_path, int(tmdb_id), media_type)
-                if not success:
-                    self._mark_status(row['id'], 'retry')
-                    raise Exception("Simkl remove-from-list failed")
-                else:
-                    self._update_synced_timestamp('simkl', row, now_str)
-                return
-            else:
-                # Custom list: Simkl API does not support writing to custom lists yet (web-only)
-                log(f"[Queue] Simkl Custom Lists do not support API modifications yet (web-only). Item {tmdb_id} was removed locally in Orac DB.", level=LOGINFO)
-                self._update_synced_timestamp('simkl', row, now_str)
-                return
+        elif update_type in ('add_to_list', 'remove_from_list'):
+            self._process_simkl_list_update(row, is_add=(update_type == 'add_to_list'), now_str=now_str)
+            return
         else:
             log(f"[Queue] Unsupported Simkl update type: {update_type}", level=LOGWARNING)
             return
@@ -315,6 +347,68 @@ class UpdateQueueWorker:
             raise Exception("Simkl update failed")
         else:
             self._update_synced_timestamp('simkl', row, now_str)
+
+    def _process_simkl_list_update(self, row, is_add: bool, now_str: str):
+        """Executes Simkl watchlist or V2 custom list add/remove queue jobs."""
+        payload = row['payload']
+        tmdb_id = payload.get('tmdb_id')
+        if tmdb_id is None:
+            raise Exception("Missing tmdb_id in Simkl list update payload")
+        raw_media_type = payload.get('item_type') or row.get('media_type', 'movie')
+        media_type = 'movie' if str(raw_media_type).lower() in ('movie', 'movies') else 'show'
+        list_id = str(payload.get('list_id') or '')
+        slug = payload.get('slug') or ''
+        list_media_type = payload.get('list_media_type')
+        imdb_id = payload.get('imdb_id')
+
+        is_watchlist = (list_id == 'simkl:watchlist') or (
+            not list_id.startswith('simkl:custom:')
+            and (slug in ('simkl-watchlist', 'watchlist') or 'watchlist' in slug.lower())
+        )
+
+        if is_watchlist:
+            if is_add:
+                from resources.lib.simkl_api import add_item_to_simkl_watchlist
+                success = add_item_to_simkl_watchlist(self.config_db_path, int(tmdb_id), media_type, status="plantowatch")
+            else:
+                from resources.lib.simkl_api import remove_item_from_simkl_watchlist
+                success = remove_item_from_simkl_watchlist(self.config_db_path, int(tmdb_id), media_type)
+            if not success:
+                raise RetryableQueueError(f"Simkl watchlist {'add' if is_add else 'remove'} failed")
+            self._update_synced_timestamp('simkl', row, now_str)
+            return
+
+        simkl_list_id = self._resolve_simkl_custom_list_id(payload)
+        if not simkl_list_id:
+            raise Exception(f"Unable to resolve Simkl custom list ID for payload: {payload}")
+
+        if is_add:
+            from resources.lib.simkl_api import add_item_to_simkl_custom_list
+            res = add_item_to_simkl_custom_list(
+                self.config_db_path,
+                simkl_list_id,
+                int(tmdb_id),
+                media_type,
+                list_media_type=list_media_type,
+                imdb_id=imdb_id,
+            )
+        else:
+            from resources.lib.simkl_api import remove_item_from_simkl_custom_list
+            res = remove_item_from_simkl_custom_list(
+                self.config_db_path,
+                simkl_list_id,
+                int(tmdb_id),
+                media_type,
+                list_media_type=list_media_type,
+                imdb_id=imdb_id,
+            )
+
+        if res.get('success'):
+            self._update_synced_timestamp('simkl', row, now_str)
+            return
+        if res.get('retryable'):
+            raise RetryableQueueError(f"Simkl custom list {'add' if is_add else 'remove'} transient error: {res.get('error')}")
+        raise Exception(f"Simkl custom list {'add' if is_add else 'remove'} permanent error: {res.get('error')}")
 
     def process_mdblist_update(self, row, update_type):
         from resources.lib.sync_engine import send_batch_to_mdblist
