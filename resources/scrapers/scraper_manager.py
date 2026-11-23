@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from resources.scrapers.limetorrents import LimeTorrentsService
 from resources.scrapers.mediafusion import MediaFusionService
 from resources.scrapers.torrentio import TorrentioService
 from resources.scrapers.piratebay import PirateBayService
@@ -18,6 +17,7 @@ from resources.scrapers.dmm import DmmService
 from resources.scrapers.bitmagnet import BitmagnetService
 from resources.scrapers.aiostreams import AIOStreamsService
 from resources.scrapers.uindex import UIndexService
+from resources.scrapers.meteor import MeteorService
 from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGWARNING, LOGDEBUG
 from resources.lib.scraper_db import ScraperDB
 
@@ -32,7 +32,6 @@ class ScraperManager:
     
     def _init_scrapers(self):
         """Initialize available scrapers and register in DB"""
-        self.scrapers['limetorrents'] = LimeTorrentsService()
         self.scrapers['mediafusion'] = MediaFusionService()
         self.scrapers['torrentio'] = TorrentioService()
         self.scrapers['piratebay'] = PirateBayService()
@@ -47,6 +46,7 @@ class ScraperManager:
         self.scrapers['bitmagnet'] = BitmagnetService()
         self.scrapers['aiostreams'] = AIOStreamsService()
         self.scrapers['uindex'] = UIndexService()
+        self.scrapers['meteor'] = MeteorService()
         
         # Register them in the database
         self.db.register_scrapers(list(self.scrapers.keys()))
@@ -120,7 +120,7 @@ class ScraperManager:
         def _run_single():
             res = _run_single_with_data(data) or []
             # For text-query scrapers, if anime Romaji title & absolute episode are present, also query Romaji + absolute_episode
-            text_scrapers = {'prowlarr', 'piratebay', 'limetorrents', 'kickass', 'torrentdownload', 'uindex', 'tbtorznab'}
+            text_scrapers = {'prowlarr', 'piratebay', 'kickass', 'torrentdownload', 'uindex', 'tbtorznab'}
             if provider in text_scrapers and data.get('is_anime') and data.get('romaji_title'):
                 try:
                     anime_data = dict(data)

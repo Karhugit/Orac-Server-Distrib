@@ -387,7 +387,7 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
 
         # For daily/syndicated shows, prioritize text-based scrapers over Stremio/IMDb-manifest proxies
         if scrape_data.get('is_daily'):
-            stremio_only = {'comet', 'torz', 'torrentio', 'mediafusion', 'aiostreams'}
+            stremio_only = {'comet', 'torz', 'torrentio', 'mediafusion', 'aiostreams', 'meteor'}
             text_scrapers = [s for s in candidate_scrapers if s.get('name') not in stremio_only]
             stremio_scrapers = [s for s in candidate_scrapers if s.get('name') in stremio_only]
             candidate_scrapers = text_scrapers + stremio_scrapers

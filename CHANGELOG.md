@@ -4,6 +4,17 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.1] - 2026-11-24
+
+### Added
+- **Meteor Scraper (`resources/scrapers/meteor.py`)** — Added the Meteor Stremio-protocol torrent scraper (`meteorfortheweebs.midnightignite.me`) supporting movies, single TV episodes, and season/show packs, registered in `ScraperManager` and prioritized for daily shows in `scrape_handler.py`.
+
+### Removed
+- **Defunct LimeTorrents Scraper** — Removed `limetorrents.py` and all references in `scraper_manager.py` and `resources/scrapers/__init__.py`.
+
+### Improved
+- **Automatic Retired-Scraper Pruning (`scraper_db.py`)** — `register_scrapers()` now automatically removes retired scraper entries (such as `limetorrents`) from existing `scrapers.db` databases on startup.
+
 ## [1.6.0] - 2026-11-23
 
 ### Added

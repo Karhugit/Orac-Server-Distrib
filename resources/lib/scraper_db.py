@@ -37,12 +37,15 @@ class ScraperDB:
             log(f"[ScraperDB] Initialization failed: {e}", level=LOGERROR)
 
     def register_scrapers(self, scraper_names):
-        """Ensures all provided scrapers are in the database."""
+        """Ensures all provided scrapers are in the database and prunes retired scrapers."""
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 for name in scraper_names:
                     cursor.execute("INSERT OR IGNORE INTO scrapers (name, active, score, total_scrapes) VALUES (?, 1, 0, 0)", (name,))
+                if scraper_names:
+                    placeholders = ','.join('?' for _ in scraper_names)
+                    cursor.execute(f"DELETE FROM scrapers WHERE name NOT IN ({placeholders})", tuple(scraper_names))
                 conn.commit()
         except Exception as e:
             log(f"[ScraperDB] Failed to register scrapers: {e}", level=LOGERROR)

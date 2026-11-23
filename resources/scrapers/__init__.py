@@ -11,12 +11,6 @@ from .base_scraper import AsyncScraperBase
 # Import scraper manager
 from .scraper_manager import ScraperManager
 
-# Optionally import specific scrapers for direct access
-try:
-    from .limetorrents import LimeTorrentsService
-except ImportError:
-    LimeTorrentsService = None
-
 # Package metadata
 __version__ = "1.0.0"
 __author__ = "Your Name"
@@ -38,7 +32,6 @@ def create_scraper_manager():
 __all__ = [
     'AsyncScraperBase',
     'ScraperManager', 
-    'LimeTorrentsService',
     'get_available_scrapers',
     'create_scraper_manager'
 ]
