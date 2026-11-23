@@ -267,6 +267,17 @@ def app_factory(
         except Exception as _e:
             log(f'[Orac] Error starting LocalLibraryWatcher: {_e}', level=LOGERROR)
 
+        # Initialize Background Download Manager
+        try:
+            from resources.lib.download_manager import DownloadManager
+            application.state.download_manager = DownloadManager(
+                config_db_path=application.state.config_db_path,
+                local_library_watcher=getattr(application.state, 'local_library_watcher', None),
+            )
+        except Exception as _e:
+            application.state.download_manager = None
+            log(f'[Orac] Error starting DownloadManager: {_e}', level=LOGERROR)
+
         # Startup Anime Dual-Indexing Bridge dataset sync (Manami + AniBridge + local overrides)
         if getattr(application.state, "anime_service", None):
             _threading.Thread(
@@ -359,6 +370,8 @@ def app_factory(
             application.state.stale_refresh_worker.stop()
         if getattr(application.state, 'local_library_watcher', None):
             application.state.local_library_watcher.stop()
+        if getattr(application.state, 'download_manager', None):
+            application.state.download_manager.stop()
         log("[Orac] Setup teardown complete", level=LOGINFO)
 
     app = FastAPI(lifespan=lifespan)
@@ -4606,6 +4619,86 @@ def app_factory(
             media_type=mime_type,
             headers={"Accept-Ranges": "bytes"}
         )
+
+    # ------------------------------------------------------------------
+    # DOWNLOAD MANAGER API
+    # ------------------------------------------------------------------
+    def _get_dm():
+        dm = getattr(app.state, 'download_manager', None)
+        if dm is None:
+            from resources.lib.download_manager import DownloadManager
+            dm = DownloadManager(
+                config_db_path=app.state.config_db_path,
+                local_library_watcher=getattr(app.state, 'local_library_watcher', None),
+            )
+            app.state.download_manager = dm
+        return dm
+
+    @app.get("/api/downloads")
+    async def api_downloads_list():
+        dm = _get_dm()
+        items = await asyncio.to_thread(dm.list_downloads)
+        active = sum(1 for d in items if d.get("status") in ("queued", "resolving", "cloud_pending", "downloading"))
+        dests = await asyncio.to_thread(dm.get_destinations)
+        return JSONResponse(status_code=200, content={
+            "success": True,
+            "downloads": items,
+            "active_count": active,
+            "destinations": dests,
+        })
+
+    @app.get("/api/downloads/destinations")
+    async def api_downloads_destinations():
+        dm = _get_dm()
+        dests = await asyncio.to_thread(dm.get_destinations)
+        return JSONResponse(status_code=200, content={"success": True, "destinations": dests})
+
+    @app.post("/api/downloads/start")
+    async def api_downloads_start(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"success": False, "error": "Invalid JSON body"})
+        dm = _get_dm()
+        res = await asyncio.to_thread(dm.start_download, body)
+        code = 200 if res.get("success") else 400
+        return JSONResponse(status_code=code, content=res)
+
+    @app.post("/api/downloads/clear")
+    async def api_downloads_clear():
+        dm = _get_dm()
+        removed = await asyncio.to_thread(dm.clear_completed)
+        return JSONResponse(status_code=200, content={"success": True, "removed": removed})
+
+    @app.post("/api/downloads/{job_id}/pause")
+    async def api_downloads_pause(job_id: str):
+        dm = _get_dm()
+        res = await asyncio.to_thread(dm.pause_download, job_id)
+        return JSONResponse(status_code=200 if res.get("success") else 400, content=res)
+
+    @app.post("/api/downloads/{job_id}/resume")
+    async def api_downloads_resume(job_id: str):
+        dm = _get_dm()
+        res = await asyncio.to_thread(dm.resume_download, job_id)
+        return JSONResponse(status_code=200 if res.get("success") else 400, content=res)
+
+    @app.post("/api/downloads/{job_id}/cancel")
+    async def api_downloads_cancel(job_id: str):
+        dm = _get_dm()
+        res = await asyncio.to_thread(dm.cancel_download, job_id)
+        return JSONResponse(status_code=200 if res.get("success") else 400, content=res)
+
+    @app.post("/api/downloads/{job_id}/retry")
+    async def api_downloads_retry(job_id: str):
+        dm = _get_dm()
+        res = await asyncio.to_thread(dm.retry_download, job_id)
+        return JSONResponse(status_code=200 if res.get("success") else 400, content=res)
+
+    @app.delete("/api/downloads/{job_id}")
+    async def api_downloads_delete(job_id: str, delete_file: bool = Query(False)):
+        dm = _get_dm()
+        res = await asyncio.to_thread(dm.delete_download, job_id, delete_file)
+        return JSONResponse(status_code=200 if res.get("success") else 404, content=res)
 
     # Serve static UI files at /web
     # The directory needs to exist to mount properly

@@ -350,27 +350,480 @@ def resolve_premiumize(magnet_url, info_hash, token, title="", season=None, epis
 
 def resolve_realdebrid(magnet_url, info_hash, token, title="", season=None, episode=None, timeout=15, air_date=None, show_number=None):
     """Unrestricts a magnet on Real-Debrid and returns direct streaming URL."""
+    res = _resolve_realdebrid_detailed(magnet_url, info_hash, token, title, season, episode, timeout, air_date, show_number)
+    return res.get('stream_url') if res.get('success') and res.get('status') == 'ready' else None
+
+
+def _pick_best_video_entry(entries, name_key='path', size_key='size', season=None, episode=None, air_date=None, show_number=None):
+    """Selects the best video file entry from a list of dicts."""
+    valid = [
+        e for e in entries
+        if str(e.get(name_key) or '').lower().endswith(VIDEO_EXTENSIONS)
+        and not any(ex in str(e.get(name_key) or '').lower().split('/')[-1] for ex in EXTRAS)
+    ]
+    if not valid:
+        valid = [e for e in entries if str(e.get(name_key) or '').lower().endswith(VIDEO_EXTENSIONS)]
+    if not valid:
+        return None
+    if season is not None and episode is not None:
+        matched = [e for e in valid if seas_ep_filter(season, episode, str(e.get(name_key) or ''), air_date=air_date, show_number=show_number)]
+        if matched:
+            matched.sort(key=lambda x: int(x.get(size_key, 0) or 0), reverse=True)
+            return matched[0]
+    valid.sort(key=lambda x: int(x.get(size_key, 0) or 0), reverse=True)
+    return valid[0]
+
+
+def _resolve_torbox_detailed(magnet_url, info_hash, token, title="", season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    if not token or token == 'empty_setting':
+        return {'success': False, 'error': 'TorBox token not configured'}
+    try:
+        headers = {'Authorization': f'Bearer {token}'}
+        add_res = requests.post('https://api.torbox.app/v1/api/torrents/createtorrent', json={'magnet': magnet_url}, headers=headers, timeout=timeout)
+        data = add_res.json()
+        if not data.get('success'):
+            return {'success': False, 'error': data.get('detail') or data.get('error') or 'TorBox add failed'}
+        torrent_id = data.get('data', {}).get('torrent_id')
+        if not torrent_id:
+            return {'success': False, 'error': 'TorBox returned no torrent_id'}
+        return _check_torbox_status(str(torrent_id), token, season=season, episode=episode, timeout=timeout, air_date=air_date, show_number=show_number)
+    except Exception as e:
+        log(f"[DebridResolver] TorBox download resolve error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def _check_torbox_status(torrent_id, token, season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    try:
+        headers = {'Authorization': f'Bearer {token}'}
+        info_res = requests.get(f'https://api.torbox.app/v1/api/torrents/mylist?id={torrent_id}', headers=headers, timeout=timeout)
+        raw = info_res.json().get('data', {})
+        info_data = raw[0] if isinstance(raw, list) and raw else (raw if isinstance(raw, dict) else {})
+        if not info_data:
+            return {'success': False, 'error': 'TorBox torrent not found'}
+
+        files = info_data.get('files', []) or []
+        progress = float(info_data.get('progress', 0) or 0)
+        if progress <= 1.0:
+            progress_pct = round(progress * 100.0, 1)
+        else:
+            progress_pct = round(progress, 1)
+
+        ready = bool(info_data.get('download_finished') or info_data.get('download_present') or progress_pct >= 100.0)
+        if not ready or not files:
+            return {
+                'success': True,
+                'status': 'cloud_pending',
+                'cloud_id': str(torrent_id),
+                'cloud_progress': min(progress_pct, 99.9),
+                'provider': 'TorBox',
+            }
+
+        best = _pick_best_video_entry(files, name_key='short_name', size_key='size', season=season, episode=episode, air_date=air_date, show_number=show_number)
+        if not best:
+            return {'success': False, 'error': 'No matching video file in TorBox torrent'}
+
+        file_id = best['id']
+        down_res = requests.get(
+            f'https://api.torbox.app/v1/api/torrents/requestdl?token={token}&torrent_id={torrent_id}&file_id={file_id}',
+            timeout=timeout
+        )
+        stream_url = down_res.json().get('data')
+        if not stream_url:
+            return {'success': False, 'error': 'TorBox requestdl returned no URL'}
+        return {
+            'success': True,
+            'status': 'ready',
+            'stream_url': stream_url,
+            'filename': best.get('short_name') or best.get('name') or '',
+            'cloud_id': str(torrent_id),
+            'cloud_progress': 100.0,
+            'provider': 'TorBox',
+        }
+    except Exception as e:
+        log(f"[DebridResolver] TorBox status check error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def _resolve_premiumize_detailed(magnet_url, info_hash, token, title="", season=None, episode=None, timeout=15, air_date=None, show_number=None, keep_in_cloud=True):
+    if not token or token == 'empty_setting':
+        return {'success': False, 'error': 'Premiumize token not configured'}
+    try:
+        headers = {'Authorization': f'Bearer {token}'}
+        cloud_id = None
+
+        # Always add to cloud when keep_in_cloud is True (so user gets a copy in Premiumize Cloud)
+        if keep_in_cloud:
+            try:
+                tr_res = requests.post('https://www.premiumize.me/api/transfer/create', data={'src': magnet_url}, headers=headers, timeout=timeout)
+                tr_data = tr_res.json()
+                if tr_data.get('status') == 'success':
+                    cloud_id = tr_data.get('id')
+            except Exception as _te:
+                log(f"[DebridResolver] Premiumize transfer/create warning: {_te}", level=LOGWARNING)
+
+        # Try instant directdl first (works immediately for cached torrents)
+        res = requests.post('https://www.premiumize.me/api/transfer/directdl', data={'src': magnet_url}, headers=headers, timeout=timeout)
+        data = res.json()
+        if data.get('status') == 'success':
+            contents = [f for f in (data.get('content', []) or []) if f.get('link')]
+            best = _pick_best_video_entry(contents, name_key='path', size_key='size', season=season, episode=episode, air_date=air_date, show_number=show_number)
+            if best:
+                fname = str(best.get('path') or '').split('/')[-1]
+                return {
+                    'success': True,
+                    'status': 'ready',
+                    'stream_url': best['link'],
+                    'filename': fname,
+                    'cloud_id': str(cloud_id) if cloud_id else None,
+                    'cloud_progress': 100.0,
+                    'provider': 'Premiumize.me',
+                }
+
+        # Not instantly cached: ensure a transfer exists and return cloud_pending
+        if not cloud_id:
+            tr_res = requests.post('https://www.premiumize.me/api/transfer/create', data={'src': magnet_url}, headers=headers, timeout=timeout)
+            tr_data = tr_res.json()
+            if tr_data.get('status') != 'success':
+                return {'success': False, 'error': tr_data.get('message') or 'Premiumize transfer failed'}
+            cloud_id = tr_data.get('id')
+
+        return {
+            'success': True,
+            'status': 'cloud_pending',
+            'cloud_id': str(cloud_id),
+            'cloud_progress': 0.0,
+            'provider': 'Premiumize.me',
+        }
+    except Exception as e:
+        log(f"[DebridResolver] Premiumize download resolve error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def _check_premiumize_status(transfer_id, magnet_url, token, season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    try:
+        headers = {'Authorization': f'Bearer {token}'}
+        # First check transfer/list for progress
+        tr_res = requests.get('https://www.premiumize.me/api/transfer/list', headers=headers, timeout=timeout)
+        transfers = tr_res.json().get('transfers', []) if tr_res.status_code == 200 else []
+        match = next((t for t in transfers if str(t.get('id')) == str(transfer_id)), None)
+
+        if match:
+            status = str(match.get('status', '')).lower()
+            if status in ('error', 'timeout', 'banned', 'deleted'):
+                return {'success': False, 'error': f"Premiumize transfer {status}: {match.get('message', '')}"}
+            prog = float(match.get('progress') or 0)
+            if prog <= 1.0:
+                prog = round(prog * 100.0, 1)
+            if status != 'finished':
+                return {
+                    'success': True,
+                    'status': 'cloud_pending',
+                    'cloud_id': str(transfer_id),
+                    'cloud_progress': min(prog, 99.9),
+                    'provider': 'Premiumize.me',
+                }
+
+        # Finished (or already cleared from transfer list) — resolve via directdl
+        res = requests.post('https://www.premiumize.me/api/transfer/directdl', data={'src': magnet_url}, headers=headers, timeout=timeout)
+        data = res.json()
+        if data.get('status') == 'success':
+            contents = [f for f in (data.get('content', []) or []) if f.get('link')]
+            best = _pick_best_video_entry(contents, name_key='path', size_key='size', season=season, episode=episode, air_date=air_date, show_number=show_number)
+            if best:
+                return {
+                    'success': True,
+                    'status': 'ready',
+                    'stream_url': best['link'],
+                    'filename': str(best.get('path') or '').split('/')[-1],
+                    'cloud_id': str(match.get('folder_id') or match.get('file_id') or transfer_id) if match else str(transfer_id),
+                    'cloud_progress': 100.0,
+                    'provider': 'Premiumize.me',
+                }
+        return {
+            'success': True,
+            'status': 'cloud_pending',
+            'cloud_id': str(transfer_id),
+            'cloud_progress': 95.0 if match else 0.0,
+            'provider': 'Premiumize.me',
+        }
+    except Exception as e:
+        log(f"[DebridResolver] Premiumize status check error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def _resolve_realdebrid_detailed(magnet_url, info_hash, token, title="", season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    if not token or token == 'empty_setting':
+        return {'success': False, 'error': 'Real-Debrid token not configured'}
     try:
         headers = {'Authorization': f'Bearer {token}'}
         add_res = requests.post('https://api.real-debrid.com/rest/1.0/torrents/addMagnet', data={'magnet': magnet_url}, headers=headers, timeout=timeout)
         data = add_res.json()
         torrent_id = data.get('id')
         if not torrent_id:
-            return None
+            return {'success': False, 'error': data.get('error') or 'Real-Debrid addMagnet failed'}
 
         requests.post(f'https://api.real-debrid.com/rest/1.0/torrents/selectFiles/{torrent_id}', data={'files': 'all'}, headers=headers, timeout=timeout)
-
-        info_res = requests.get(f'https://api.real-debrid.com/rest/1.0/torrents/info/{torrent_id}', headers=headers, timeout=timeout)
-        info = info_res.json()
-        links = info.get('links', [])
-        if not links:
-            return None
-
-        unres = requests.post('https://api.real-debrid.com/rest/1.0/unrestrict/link', data={'link': links[0]}, headers=headers, timeout=timeout)
-        return unres.json().get('download')
+        return _check_realdebrid_status(str(torrent_id), token, season=season, episode=episode, timeout=timeout, air_date=air_date, show_number=show_number)
     except Exception as e:
         log(f"[DebridResolver] Real-Debrid resolve error: {e}", level=LOGERROR)
-        return None
+        return {'success': False, 'error': str(e)}
+
+
+def _check_realdebrid_status(torrent_id, token, season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    try:
+        headers = {'Authorization': f'Bearer {token}'}
+        info_res = requests.get(f'https://api.real-debrid.com/rest/1.0/torrents/info/{torrent_id}', headers=headers, timeout=timeout)
+        info = info_res.json()
+        rd_status = str(info.get('status', '')).lower()
+        if rd_status in ('magnet_error', 'error', 'virus', 'dead'):
+            return {'success': False, 'error': f"Real-Debrid torrent error: {rd_status}"}
+
+        links = info.get('links', []) or []
+        if rd_status != 'downloaded' or not links:
+            return {
+                'success': True,
+                'status': 'cloud_pending',
+                'cloud_id': str(torrent_id),
+                'cloud_progress': float(info.get('progress', 0) or 0),
+                'provider': 'Real-Debrid',
+            }
+
+        # Map selected files to links
+        selected_files = [f for f in (info.get('files', []) or []) if f.get('selected') == 1]
+        chosen_link = links[0]
+        if len(selected_files) == len(links) and selected_files:
+            paired = []
+            for f, lnk in zip(selected_files, links):
+                paired.append({'path': f.get('path', ''), 'size': f.get('bytes', 0), 'link': lnk})
+            best = _pick_best_video_entry(paired, name_key='path', size_key='size', season=season, episode=episode, air_date=air_date, show_number=show_number)
+            if best:
+                chosen_link = best['link']
+
+        unres = requests.post('https://api.real-debrid.com/rest/1.0/unrestrict/link', data={'link': chosen_link}, headers=headers, timeout=timeout)
+        u_data = unres.json()
+        stream_url = u_data.get('download')
+        if not stream_url:
+            return {'success': False, 'error': u_data.get('error') or 'Real-Debrid unrestrict failed'}
+        return {
+            'success': True,
+            'status': 'ready',
+            'stream_url': stream_url,
+            'filename': u_data.get('filename') or '',
+            'cloud_id': str(torrent_id),
+            'cloud_progress': 100.0,
+            'provider': 'Real-Debrid',
+        }
+    except Exception as e:
+        log(f"[DebridResolver] Real-Debrid status check error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def _resolve_alldebrid_detailed(magnet_url, info_hash, token, title="", season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    if not token or token == 'empty_setting':
+        return {'success': False, 'error': 'AllDebrid token not configured'}
+    try:
+        up_res = requests.post(
+            f'https://api.alldebrid.com/v4/magnet/upload?agent=Orac&apikey={token}',
+            data={'magnets[]': magnet_url},
+            timeout=timeout
+        )
+        up_data = up_res.json()
+        magnets = up_data.get('data', {}).get('magnets', [])
+        if not magnets or magnets[0].get('error'):
+            err = magnets[0].get('error', {}).get('message') if magnets else 'AllDebrid upload failed'
+            return {'success': False, 'error': err}
+        magnet_id = magnets[0].get('id')
+        return _check_alldebrid_status(str(magnet_id), token, season=season, episode=episode, timeout=timeout, air_date=air_date, show_number=show_number)
+    except Exception as e:
+        log(f"[DebridResolver] AllDebrid resolve error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def _check_alldebrid_status(magnet_id, token, season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    try:
+        st_res = requests.get(f'https://api.alldebrid.com/v4/magnet/status?agent=Orac&apikey={token}&id={magnet_id}', timeout=timeout)
+        m_data = st_res.json().get('data', {}).get('magnets', {})
+        if isinstance(m_data, list):
+            m_data = m_data[0] if m_data else {}
+        code = int(m_data.get('statusCode', 0) or 0)
+        if code >= 5:
+            return {'success': False, 'error': f"AllDebrid magnet error: {m_data.get('status', code)}"}
+        if code != 4:
+            size = float(m_data.get('size', 0) or 0)
+            downloaded = float(m_data.get('downloaded', 0) or 0)
+            pct = round((downloaded / size) * 100.0, 1) if size > 0 else 0.0
+            return {
+                'success': True,
+                'status': 'cloud_pending',
+                'cloud_id': str(magnet_id),
+                'cloud_progress': min(pct, 99.9),
+                'provider': 'AllDebrid',
+            }
+
+        links = m_data.get('links', []) or []
+        best = _pick_best_video_entry(links, name_key='filename', size_key='size', season=season, episode=episode, air_date=air_date, show_number=show_number)
+        if not best or not best.get('link'):
+            return {'success': False, 'error': 'No matching video file in AllDebrid magnet'}
+
+        un_res = requests.get(
+            f'https://api.alldebrid.com/v4/link/unlock?agent=Orac&apikey={token}',
+            params={'link': best['link']},
+            timeout=timeout
+        )
+        u_data = un_res.json().get('data', {})
+        stream_url = u_data.get('link')
+        if not stream_url:
+            return {'success': False, 'error': 'AllDebrid unlock failed'}
+        return {
+            'success': True,
+            'status': 'ready',
+            'stream_url': stream_url,
+            'filename': u_data.get('filename') or best.get('filename') or '',
+            'cloud_id': str(magnet_id),
+            'cloud_progress': 100.0,
+            'provider': 'AllDebrid',
+        }
+    except Exception as e:
+        log(f"[DebridResolver] AllDebrid status check error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def _resolve_offcloud_detailed(magnet_url, info_hash, token, title="", season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    if not token or token == 'empty_setting':
+        return {'success': False, 'error': 'Offcloud token not configured'}
+    try:
+        res = requests.post(f'https://offcloud.com/api/cloud?key={token}', json={'url': magnet_url}, timeout=timeout)
+        data = res.json()
+        req_id = data.get('requestId')
+        if not req_id:
+            return {'success': False, 'error': data.get('error') or 'Offcloud cloud add failed'}
+        return _check_offcloud_status(str(req_id), token, season=season, episode=episode, timeout=timeout, air_date=air_date, show_number=show_number)
+    except Exception as e:
+        log(f"[DebridResolver] Offcloud resolve error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def _check_offcloud_status(req_id, token, season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    try:
+        res = requests.post(f'https://offcloud.com/api/cloud/status?key={token}', json={'requestIds': [req_id]}, timeout=timeout)
+        requests_list = res.json().get('requests', [])
+        item = requests_list[0] if requests_list else {}
+        st = str(item.get('status', '')).lower()
+        if st in ('error', 'canceled'):
+            return {'success': False, 'error': f"Offcloud transfer {st}"}
+        if st != 'downloaded':
+            return {
+                'success': True,
+                'status': 'cloud_pending',
+                'cloud_id': str(req_id),
+                'cloud_progress': float(item.get('amount', 0) or 0),
+                'provider': 'Offcloud',
+            }
+        # Explore directory or direct url
+        exp_res = requests.get(f'https://offcloud.com/api/cloud/explore/{req_id}?key={token}', timeout=timeout)
+        exp_urls = exp_res.json() if exp_res.status_code == 200 else []
+        if isinstance(exp_urls, list) and exp_urls:
+            entries = [{'path': u, 'size': 0, 'link': u} for u in exp_urls if isinstance(u, str)]
+            best = _pick_best_video_entry(entries, name_key='path', size_key='size', season=season, episode=episode, air_date=air_date, show_number=show_number)
+            if best:
+                return {
+                    'success': True,
+                    'status': 'ready',
+                    'stream_url': best['link'],
+                    'filename': unquote(best['link'].split('/')[-1]),
+                    'cloud_id': str(req_id),
+                    'cloud_progress': 100.0,
+                    'provider': 'Offcloud',
+                }
+        direct = item.get('url')
+        if direct:
+            return {
+                'success': True,
+                'status': 'ready',
+                'stream_url': direct,
+                'filename': item.get('fileName') or unquote(direct.split('/')[-1]),
+                'cloud_id': str(req_id),
+                'cloud_progress': 100.0,
+                'provider': 'Offcloud',
+            }
+        return {'success': False, 'error': 'Offcloud returned no downloadable file'}
+    except Exception as e:
+        log(f"[DebridResolver] Offcloud status check error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def _resolve_easydebrid_detailed(magnet_url, info_hash, token, title="", season=None, episode=None, timeout=15, air_date=None, show_number=None):
+    if not token or token == 'empty_setting':
+        return {'success': False, 'error': 'EasyDebrid token not configured'}
+    try:
+        headers = {'Authorization': f'Bearer {token}'}
+        res = requests.post('https://easydebrid.com/api/v1/link/generate', json={'url': magnet_url}, headers=headers, timeout=timeout)
+        data = res.json()
+        files = data.get('files', []) or []
+        best = _pick_best_video_entry(files, name_key='filename', size_key='size', season=season, episode=episode, air_date=air_date, show_number=show_number)
+        if not best or not best.get('url'):
+            return {'success': False, 'error': data.get('error') or 'EasyDebrid generate failed'}
+        return {
+            'success': True,
+            'status': 'ready',
+            'stream_url': best['url'],
+            'filename': best.get('filename') or '',
+            'cloud_id': None,
+            'cloud_progress': 100.0,
+            'provider': 'EasyDebrid',
+        }
+    except Exception as e:
+        log(f"[DebridResolver] EasyDebrid resolve error: {e}", level=LOGERROR)
+        return {'success': False, 'error': str(e)}
+
+
+def resolve_for_download(provider, magnet_url, info_hash=None, title="", season=None, episode=None, cfg=None, air_date=None, show_number=None, keep_in_cloud=True):
+    """
+    Adds a source to the Debrid cloud (if applicable) and resolves a direct download URL.
+    Returns a dict: {success, status ('ready'|'cloud_pending'), stream_url, filename, cloud_id, cloud_progress, provider, error}.
+    """
+    if not cfg:
+        cfg = {}
+    p_lower = (provider or '').lower()
+    if 'torbox' in p_lower or p_lower == 'tb':
+        return _resolve_torbox_detailed(magnet_url, info_hash, cfg.get('tb.token'), title, season, episode, air_date=air_date, show_number=show_number)
+    elif 'premiumize' in p_lower or p_lower == 'pm':
+        return _resolve_premiumize_detailed(magnet_url, info_hash, cfg.get('pm.token'), title, season, episode, air_date=air_date, show_number=show_number, keep_in_cloud=keep_in_cloud)
+    elif 'real-debrid' in p_lower or 'realdebrid' in p_lower or p_lower == 'rd':
+        return _resolve_realdebrid_detailed(magnet_url, info_hash, cfg.get('rd.token'), title, season, episode, air_date=air_date, show_number=show_number)
+    elif 'alldebrid' in p_lower or p_lower == 'ad':
+        return _resolve_alldebrid_detailed(magnet_url, info_hash, cfg.get('ad.token'), title, season, episode, air_date=air_date, show_number=show_number)
+    elif 'offcloud' in p_lower or p_lower == 'oc':
+        return _resolve_offcloud_detailed(magnet_url, info_hash, cfg.get('oc.token'), title, season, episode, air_date=air_date, show_number=show_number)
+    elif 'easydebrid' in p_lower or p_lower == 'ed':
+        return _resolve_easydebrid_detailed(magnet_url, info_hash, cfg.get('ed.token'), title, season, episode, air_date=air_date, show_number=show_number)
+    elif 'easynews' in p_lower or p_lower == 'en':
+        from resources.lib.easynews_client import resolve_easynews
+        url = resolve_easynews(magnet_url, cfg=cfg)
+        if url:
+            return {'success': True, 'status': 'ready', 'stream_url': url, 'filename': '', 'cloud_id': None, 'cloud_progress': 100.0, 'provider': 'EasyNews'}
+        return {'success': False, 'error': 'EasyNews resolve failed'}
+    else:
+        return {'success': False, 'error': f'Unsupported provider: {provider}'}
+
+
+def check_cloud_transfer_status(provider, cloud_id, magnet_url="", season=None, episode=None, cfg=None, air_date=None, show_number=None):
+    """Polls an in-progress uncached transfer on the Debrid provider."""
+    if not cfg:
+        cfg = {}
+    p_lower = (provider or '').lower()
+    if 'torbox' in p_lower or p_lower == 'tb':
+        return _check_torbox_status(cloud_id, cfg.get('tb.token'), season=season, episode=episode, air_date=air_date, show_number=show_number)
+    elif 'premiumize' in p_lower or p_lower == 'pm':
+        return _check_premiumize_status(cloud_id, magnet_url, cfg.get('pm.token'), season=season, episode=episode, air_date=air_date, show_number=show_number)
+    elif 'real-debrid' in p_lower or 'realdebrid' in p_lower or p_lower == 'rd':
+        return _check_realdebrid_status(cloud_id, cfg.get('rd.token'), season=season, episode=episode, air_date=air_date, show_number=show_number)
+    elif 'alldebrid' in p_lower or p_lower == 'ad':
+        return _check_alldebrid_status(cloud_id, cfg.get('ad.token'), season=season, episode=episode, air_date=air_date, show_number=show_number)
+    elif 'offcloud' in p_lower or p_lower == 'oc':
+        return _check_offcloud_status(cloud_id, cfg.get('oc.token'), season=season, episode=episode, air_date=air_date, show_number=show_number)
+    return {'success': False, 'error': f'Cloud status polling not supported for {provider}'}
+
 
 def resolve_stream(provider, magnet_url, info_hash, title="", season=None, episode=None, cfg=None, air_date=None, show_number=None):
     """
@@ -384,6 +837,17 @@ def resolve_stream(provider, magnet_url, info_hash, title="", season=None, episo
         return resolve_torbox(magnet_url, info_hash, cfg.get('tb.token'), title, season, episode, air_date=air_date, show_number=show_number)
     elif 'premiumize' in p_lower or 'pm' in p_lower:
         return resolve_premiumize(magnet_url, info_hash, cfg.get('pm.token'), title, season, episode, air_date=air_date, show_number=show_number)
+    elif 'real-debrid' in p_lower or 'realdebrid' in p_lower or p_lower == 'rd':
+        return resolve_realdebrid(magnet_url, info_hash, cfg.get('rd.token'), title, season, episode, air_date=air_date, show_number=show_number)
+    elif 'alldebrid' in p_lower or p_lower == 'ad':
+        res = _resolve_alldebrid_detailed(magnet_url, info_hash, cfg.get('ad.token'), title, season, episode, air_date=air_date, show_number=show_number)
+        return res.get('stream_url') if res.get('success') and res.get('status') == 'ready' else None
+    elif 'offcloud' in p_lower or p_lower == 'oc':
+        res = _resolve_offcloud_detailed(magnet_url, info_hash, cfg.get('oc.token'), title, season, episode, air_date=air_date, show_number=show_number)
+        return res.get('stream_url') if res.get('success') and res.get('status') == 'ready' else None
+    elif 'easydebrid' in p_lower or p_lower == 'ed':
+        res = _resolve_easydebrid_detailed(magnet_url, info_hash, cfg.get('ed.token'), title, season, episode, air_date=air_date, show_number=show_number)
+        return res.get('stream_url') if res.get('success') and res.get('status') == 'ready' else None
     elif 'easynews' in p_lower or 'en' == p_lower:
         from resources.lib.easynews_client import resolve_easynews
         return resolve_easynews(magnet_url, cfg=cfg)

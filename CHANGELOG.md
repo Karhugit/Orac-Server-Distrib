@@ -4,6 +4,15 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.0] - 2026-11-23
+
+### Added
+- **Web UI Download Manager (`download_manager.py`, `http_server.py`, `index.html`)** — Select any Movie or TV Show from List Manager, Discover Studio, or the Details modal to scrape sources, add to your Debrid cloud, and download directly to a local Orac library folder.
+- **Interactive Scrape & Source Picker Modal (`index.html`)** — Includes a TV Season/Episode picker, quality filter chips (`All` / `4K` / `1080p` / `720p`) and release text filter, action selector (`Add to Cloud & Download Locally` or `Add to Debrid Cloud Only`), Local Folder slot (1–5) + custom Directory Browser destination selector, and a *Keep copy in Debrid cloud* toggle.
+- **Downloads Queue Tab & REST API (`/api/downloads/*`)** — Added a live-polling Downloads tab with active-count nav badge, progress bars, transfer speed & ETA, Pause/Resume (`Range` resumable `.part` downloads), Retry, Cancel, Remove, and Clear Finished controls, backed by SQLite persistence (`downloads` table in `config.db`).
+- **Auto-Indexing on Completion (`download_manager.py`)** — Completed local downloads are immediately inspected and indexed into `local_media_library` so Liberator 2 sees them as Local Orac sources right away.
+- **Expanded Debrid Cloud & Download Resolvers (`debrid_resolver.py`)** — Added `resolve_for_download()` and `check_cloud_transfer_status()` supporting both instant cached and uncached cloud transfers across Premiumize.me, TorBox, Real-Debrid, AllDebrid, Offcloud, EasyDebrid, and EasyNews; wired Real-Debrid, AllDebrid, Offcloud, and EasyDebrid into `resolve_stream()`.
+
 ## [1.5.10] - 2026-11-22
 
 ### Added
