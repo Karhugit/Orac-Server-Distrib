@@ -157,11 +157,12 @@ def init_static_tvshows_db(db_path=None, conn=None):
             );
         """)
 
-        # Migration: Add language, tvdb_id, and fanart_last_updated columns if they do not exist
+        # Migration: Add language, tvdb_id, fanart_last_updated, and tvmaze_id columns if they do not exist
         for col, col_type in [
             ("language", "TEXT"),
             ("tvdb_id", "TEXT"),
-            ("fanart_last_updated", "INTEGER")
+            ("fanart_last_updated", "INTEGER"),
+            ("tvmaze_id", "INTEGER"),
         ]:
             try:
                 cursor.execute(f"ALTER TABLE shows ADD COLUMN {col} {col_type}")

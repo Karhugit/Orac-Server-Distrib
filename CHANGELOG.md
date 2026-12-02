@@ -4,6 +4,15 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.2] - 2026-12-03
+
+### Added
+- **TVMaze Metadata Fallback & Episode Enrichment (`tvmaze_client.py`, `stale_episode_refresh.py`, `shows_handler.py`, `db_init.py`, `config_handler.py`, `http_server.py`, `index.html`)** — Added a zero-auth TVMaze client (default ON, toggleable in Web UI Platforms panel, plus `GET /sync_tvmaze`) that backfills missing episode air dates, runtimes, titles, overviews, ratings, and stills without overwriting existing TMDb/Trakt data.
+- **Include Watchlists in Next Episodes (`episodes_handler.py`, `http_server.py`)** — Added `include_watchlists` query parameter to `GET /next_episodes` to include the first unwatched regular episode (`season > 0`) for shows on all authorized providers' watchlists (Trakt, Simkl, MDBList, PunchPlay, TMDb), deduplicated and excluding dropped or completed shows.
+
+### Fixed
+- **Generic Lists Media-Type Resolution (`lists_handler.py`)** — Updated `get_generic_lists()` to include canonical Trakt/TMDb/Simkl/PunchPlay generic movie and TV lists even when local DB counts are `0` (`add_to_library = 0`), and included `list_id` in each entry.
+
 ## [1.6.1] - 2026-11-24
 
 ### Added

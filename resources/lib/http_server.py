@@ -30,6 +30,7 @@ from resources.lib.reload_handler import clear_databases
 from resources.lib.queue_worker import UpdateQueueWorker
 from resources.lib.trakt_maintenance_worker import TraktMaintenanceWorker
 from resources.lib.stale_episode_refresh import StaleEpisodeRefreshWorker
+from resources.lib.tvmaze_client import get_tvmaze_client
 from resources.lib.db_sync_manager import sync_lists_and_items, sync_single_list_items, remove_single_list_items
 from resources.lib.episodes_handler import get_next_episodes
 from resources.lib.watched import update_next_episode, mark_movie_watched, mark_tvshow_watched, drop_tvshow, scrobble_anime_playback
@@ -202,11 +203,15 @@ def app_factory(
             application.state.trakt_maintenance_worker = None
             log("[Orac] Trakt maintenance worker skipped (no history_sync_db_path).", level=LOGWARNING)
 
-        # Stale episode metadata refresh worker
+        # Stale episode metadata refresh worker (with TVMaze enrichment fallback)
+        tvmaze_client = get_tvmaze_client()
+        application.state.tvmaze_client = tvmaze_client
         stale_refresh_worker = StaleEpisodeRefreshWorker(
             tmdb_handler=application.state.tmdb_handler,
             tvshows_static_db_path=application.state.tvshows_static_db_path,
             trakt_handler=application.state.trakt_handler,
+            tvmaze_client=tvmaze_client,
+            config_db_path=application.state.config_db_path,
             refresh_interval=86400,   # 24-hour cycle
             batch_size=100,
             startup_delay=120,        # wait 2 min after startup before first pass
@@ -747,11 +752,15 @@ def app_factory(
         query = parse_qs_fastapi(request)
         user = query.get("user", [None])[0]
         include_unaired = query.get("include_unaired", ["false"])[0].lower() in ("true", "1", "yes")
+        include_watchlists = query.get("include_watchlists", ["false"])[0].lower() in ("true", "1", "yes")
         result = get_next_episodes(
             app.state.tvshows_dynamic_db_path,
             app.state.tvshows_static_db_path,
             user=user,
-            include_unaired=include_unaired
+            include_unaired=include_unaired,
+            include_watchlists=include_watchlists,
+            lists_db_path=app.state.lists_db_path,
+            config_db_path=app.state.config_db_path,
         )
         if result is not None:
             return send_safe(200, result)
@@ -987,6 +996,33 @@ def app_factory(
                 log(f"[Orac] Error running on-demand IntroDB sync: {e}", level=LOGERROR)
         asyncio.create_task(_run_introdb_sync())
         return JSONResponse(status_code=200, content={"status": "started", "message": f"IntroDB segment sync started (limit={max_episodes})"})
+
+    @app.get("/sync_tvmaze")
+    async def sync_tvmaze_route():
+        from resources.lib.config_handler import get_tvmaze_config
+        if not get_tvmaze_config(app.state.config_db_path).get("tvmaze_enabled", True):
+            return JSONResponse(
+                status_code=200,
+                content={"status": "disabled", "message": "TVMaze metadata fallback is currently disabled."},
+            )
+        worker = getattr(app.state, "stale_refresh_worker", None)
+        if worker is None:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "unavailable", "message": "Stale episode refresh worker is not initialized."},
+            )
+
+        async def _run_tvmaze_sync():
+            try:
+                await asyncio.to_thread(worker.run_refresh_pass)
+            except Exception as e:
+                log(f"[Orac] Error running on-demand TVMaze refresh pass: {e}", level=LOGERROR)
+
+        asyncio.create_task(_run_tvmaze_sync())
+        return JSONResponse(
+            status_code=200,
+            content={"status": "started", "message": "TVMaze stale episode metadata refresh started"},
+        )
 
     @app.get("/tags")
     async def get_tags_h(request: Request):
@@ -1375,12 +1411,14 @@ def app_factory(
                 })
                 
                 trakt_to_mdblist_sync_enabled = (data.get('trakt_to_mdblist_sync') == 'true')
+                tvmaze_enabled = (str(data.get('tvmaze_enabled', 'true')).strip().lower() == 'true')
                     
                 return JSONResponse(status_code=200, content={
                     "success": True, 
                     "platforms": platforms,
                     "fanart_storage_mode": fanart_storage_mode,
-                    "trakt_to_mdblist_sync": trakt_to_mdblist_sync_enabled
+                    "trakt_to_mdblist_sync": trakt_to_mdblist_sync_enabled,
+                    "tvmaze_enabled": tvmaze_enabled
                 })
         except Exception as e:
             log(f"Error fetching platform tokens from config DB: {e}", level=LOGERROR)
@@ -1397,6 +1435,19 @@ def app_factory(
             return JSONResponse(status_code=200 if success else 500, content={"success": success, "enabled": enabled})
         except Exception as e:
             log(f"Error updating Trakt -> MDBList sync setting: {e}", level=LOGERROR)
+            return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
+
+    @app.post("/api/web/platforms/tvmaze_enrichment")
+    async def update_tvmaze_enrichment_api(request: Request):
+        try:
+            body = await request.json()
+            enabled = bool(body.get("enabled", True))
+            val_str = "true" if enabled else "false"
+            success = update_config_values({"tvmaze_enabled": val_str}, app.state.config_db_path)
+            log(f"[TVMaze] Updated TVMaze metadata enrichment toggle to: {val_str}", level=LOGINFO)
+            return JSONResponse(status_code=200 if success else 500, content={"success": success, "enabled": enabled})
+        except Exception as e:
+            log(f"Error updating TVMaze metadata enrichment setting: {e}", level=LOGERROR)
             return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
 
     # In-memory store for PKCE sessions

@@ -107,38 +107,87 @@ def get_my_lists(db_path, list_name, item_type, ext_indexes_db_path=None, exclud
     log(f"[Orac] Found {len(formatted_lists)} my lists", level=LOGDEBUG)
     return formatted_lists
 
+def _get_generic_list_media_type(source, slug):
+    """Returns canonical 'movie' or 'show' for known generic lists, else None."""
+    src = (source or '').strip().lower()
+    slg = (slug or '').strip()
+    if not slg:
+        return None
+    mtype = None
+    try:
+        if src == 'trakt':
+            from resources.lib.trakt_lists import TRAKT_GENERIC_LISTS
+            mtype = (TRAKT_GENERIC_LISTS.get(slg) or {}).get('media_type')
+        elif src == 'tmdb':
+            from resources.lib.tmdb_lists import TMDB_GENERIC_LISTS
+            mtype = next((item.get('type') for item in TMDB_GENERIC_LISTS if item.get('slug') == slg), None)
+        elif src == 'simkl':
+            from resources.lib.simkl_lists import SIMKL_GENERIC_LISTS
+            mtype = next((item.get('type') for item in SIMKL_GENERIC_LISTS if item.get('slug') == slg), None)
+        elif src == 'punchplay':
+            from resources.lib.punchplay_lists import PUNCHPLAY_GENERIC_LISTS
+            mtype = next((item.get('type') for item in PUNCHPLAY_GENERIC_LISTS if item.get('slug') == slg), None)
+    except Exception as exc:
+        log(f"[Orac] Error resolving generic list media type for {src}/{slg}: {exc}", level=LOGDEBUG)
+        return None
+
+    if not mtype:
+        return None
+    mtype_norm = str(mtype).strip().lower()
+    if mtype_norm == 'movie':
+        return 'movie'
+    if mtype_norm in ('show', 'tvshow', 'tv'):
+        return 'show'
+    return None
+
+
 def get_generic_lists(db_path, list_name, item_type, ext_indexes_db_path=None):
     formatted_lists = []
     log(f"[Orac] Fetching generic lists of type: {item_type}", level=LOGDEBUG)
-    conn = db_connect(db_path)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-
     not_ext_index_cond = "(list_id IS NULL OR list_id NOT LIKE 'tmdb:index:%')"
 
-    if item_type == 'movie':
-        cursor.execute(f"SELECT list_id, name, user, source, slug, add_to_library, item_count_movies AS item_count FROM lists WHERE item_count_movies > 0 AND user IN ('trakt', 'tmdb', 'simkl', 'punchplay') AND {not_ext_index_cond}")
-    elif item_type == 'tvshow':
-        cursor.execute(f"SELECT list_id, name, user, source, slug, add_to_library, item_count_shows AS item_count FROM lists WHERE item_count_shows > 0 AND user IN ('trakt', 'tmdb', 'simkl', 'punchplay') AND {not_ext_index_cond}")
-    elif item_type == 'all':
-        cursor.execute(f"SELECT list_id, name, user, source, slug, add_to_library, item_count_movies + item_count_shows AS item_count FROM lists WHERE user IN ('trakt', 'tmdb', 'simkl', 'punchplay') AND {not_ext_index_cond}")
-    else:
-        cursor.execute(f"SELECT list_id, name, user, source, slug, add_to_library, item_count_movies + item_count_shows AS item_count FROM lists WHERE item_count_movies + item_count_shows > 0 AND user IN ('trakt', 'tmdb', 'simkl', 'punchplay') AND {not_ext_index_cond}")
+    with db_connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            SELECT list_id, name, user, source, slug, add_to_library, item_count_movies, item_count_shows
+            FROM lists
+            WHERE user IN ('trakt', 'tmdb', 'simkl', 'punchplay') AND {not_ext_index_cond}
+        """)
+        rows = cursor.fetchall()
 
-    rows = cursor.fetchall()
-
+    norm_item_type = (item_type or '').strip().lower()
     for row in rows:
+        movies_cnt = row['item_count_movies'] or 0
+        shows_cnt = row['item_count_shows'] or 0
+        row_source = row['source'] or row['user']
+        canonical_type = _get_generic_list_media_type(row_source, row['slug'])
+
+        if norm_item_type == 'movie':
+            if not (movies_cnt > 0 or canonical_type == 'movie'):
+                continue
+            item_count = movies_cnt
+        elif norm_item_type == 'tvshow':
+            if not (shows_cnt > 0 or canonical_type == 'show'):
+                continue
+            item_count = shows_cnt
+        elif norm_item_type == 'all':
+            item_count = movies_cnt + shows_cnt
+        else:
+            if not ((movies_cnt + shows_cnt) > 0 or canonical_type is not None):
+                continue
+            item_count = movies_cnt + shows_cnt
+
         formatted_lists.append({
+            'list_id': row['list_id'],
             'name': row['name'],
             'user': row['user'],
             'owner': row['user'],
-            'source': row['source'], 
+            'source': row['source'],
             'slug': row['slug'],
-            'item_count': row['item_count'],
+            'item_count': item_count,
             'add_to_library': row['add_to_library']
         })
-    
-    conn.close()
 
     log(f"[Orac] Found {len(formatted_lists)} generic lists", level=LOGDEBUG)
     return formatted_lists

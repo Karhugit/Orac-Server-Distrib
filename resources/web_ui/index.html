@@ -1933,6 +1933,17 @@
                                 <button id="fanart-mode-local-btn" class="btn-sm-action btn-sm-secondary" style="padding: 0.2rem 0.55rem; font-size: 0.72rem;" onclick="handleFanartStorageModeChange('Local')">Local</button>
                             </div>
                         </div>
+                        <!-- TVMaze metadata fallback option (always visible, no API key needed) -->
+                        <div id="tvmaze-enrichment-container" class="platform-sync-option">
+                            <div class="platform-sync-label" title="Fill missing episode air dates, overviews, runtimes & stills from TVMaze (no API key required)">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: #34d399; flex-shrink: 0;"><rect x="2" y="7" width="20" height="15" rx="2" ry="2"></rect><polyline points="17 2 12 7 7 2"></polyline></svg>
+                                <span>TVMaze Metadata Fallback</span>
+                            </div>
+                            <label class="form-switch" title="Fill missing episode air dates, overviews, runtimes & stills from TVMaze (no API key required)">
+                                <input type="checkbox" id="toggle-tvmaze-enrichment" checked onchange="handleTvmazeEnrichmentToggle(this.checked)">
+                                <span class="switch-slider"></span>
+                            </label>
+                        </div>
                     </div>
 
                     <!-- Column 2: Services Status -->
@@ -3733,7 +3744,7 @@ Orac Server Port: 8000 (default)</div>
             try {
                 const response = await fetch('/api/web/platforms');
                 const data = await response.json();
-                if (data.success) renderPlatforms(data.platforms, data.trakt_to_mdblist_sync, data.fanart_storage_mode);
+                if (data.success) renderPlatforms(data.platforms, data.trakt_to_mdblist_sync, data.fanart_storage_mode, data.tvmaze_enabled);
             } catch (error) { console.error('Failed to load platforms', error); }
         }
 
@@ -3806,14 +3817,19 @@ Orac Server Port: 8000 (default)</div>
 
         let currentFanartStorageMode = 'URL';
 
-        function renderPlatforms(platforms, traktToMdblistSyncEnabled, fanartStorageMode) {
+        function renderPlatforms(platforms, traktToMdblistSyncEnabled, fanartStorageMode, tvmazeEnabled) {
             const container = document.getElementById('platforms-container');
             container.innerHTML = ''; 
             const syncToggleContainer = document.getElementById('trakt-mdblist-sync-container');
             const syncCheckbox = document.getElementById('toggle-trakt-mdblist-sync');
+            const tvmazeCheckbox = document.getElementById('toggle-tvmaze-enrichment');
             const fanartStorageContainer = document.getElementById('fanart-storage-mode-container');
             const fanartUrlBtn = document.getElementById('fanart-mode-url-btn');
             const fanartLocalBtn = document.getElementById('fanart-mode-local-btn');
+
+            if (tvmazeCheckbox) {
+                tvmazeCheckbox.checked = (tvmazeEnabled !== undefined ? Boolean(tvmazeEnabled) : true);
+            }
 
             if (fanartStorageMode) {
                 currentFanartStorageMode = fanartStorageMode;
@@ -3969,6 +3985,26 @@ Orac Server Port: 8000 (default)</div>
             } catch (err) {
                 console.error('Error updating Trakt -> MDBlist sync option', err);
                 if (syncCheckbox) syncCheckbox.checked = !enabled;
+                alert('Error connecting to server to update setting.');
+            }
+        }
+
+        async function handleTvmazeEnrichmentToggle(enabled) {
+            const tvmazeCheckbox = document.getElementById('toggle-tvmaze-enrichment');
+            try {
+                const resp = await fetch('/api/web/platforms/tvmaze_enrichment', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: enabled })
+                });
+                const data = await resp.json();
+                if (!data.success) {
+                    if (tvmazeCheckbox) tvmazeCheckbox.checked = !enabled;
+                    alert('Failed to update TVMaze metadata fallback setting');
+                }
+            } catch (err) {
+                console.error('Error updating TVMaze metadata fallback option', err);
+                if (tvmazeCheckbox) tvmazeCheckbox.checked = !enabled;
                 alert('Error connecting to server to update setting.');
             }
         }

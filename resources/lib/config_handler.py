@@ -225,6 +225,19 @@ def get_fanart_config(config_db_path=None):
     }
 
 
+def get_tvmaze_config(config_db_path=None):
+    if config_db_path is None:
+        from resources.lib.database_manager import DatabaseManager
+        config_db_path = DatabaseManager().get_path('config')
+    if not config_db_path:
+        from pathlib import Path
+        config_db_path = str(Path(__file__).resolve().parent.parent.parent / "config.db")
+
+    val = get_config_value('tvmaze_enabled', config_db_path, 'true')
+    enabled = str(val).strip().lower() == 'true'
+    return {'tvmaze_enabled': enabled}
+
+
 def get_all_config(config_db_path):
     """Fetches all key-value pairs from the config database as a dict."""
     try:

@@ -102,12 +102,16 @@ class StaleEpisodeRefreshWorker:
         tmdb_handler,
         tvshows_static_db_path: str,
         trakt_handler=None,
+        tvmaze_client=None,
+        config_db_path: str | None = None,
         refresh_interval: int = 86400,   # 24 hours
         batch_size: int = 100,
         startup_delay: int = 120,        # give server time to fully start
     ):
         self.tmdb = tmdb_handler
         self.trakt = trakt_handler   # optional; used as fallback for runtime etc.
+        self.tvmaze = tvmaze_client  # optional; zero-auth fallback for air date, overview, runtime, thumb
+        self.config_db_path = config_db_path
         self.db_path = tvshows_static_db_path
         self.refresh_interval = refresh_interval
         self.batch_size = batch_size
@@ -178,6 +182,7 @@ class StaleEpisodeRefreshWorker:
         log(f"[StaleEpisodeRefresh] Found {len(stale_episodes)} stale episode(s) to refresh.", level=LOGINFO)
 
         refreshed = 0
+        tvmaze_enriched = 0
         skipped = 0
         failed = 0
 
@@ -197,12 +202,35 @@ class StaleEpisodeRefreshWorker:
                 tmdb_data  = self._fetch_tmdb_episode(show_tmdb_id, season, episode_num)
                 trakt_data = self._fetch_trakt_episode(show_slug, show_trakt_id, season, episode_num)
 
-                if not tmdb_data and not trakt_data:
+                td = tmdb_data or {}
+                tr = trakt_data or {}
+                has_tvmaze_gap = (
+                    not (td.get("runtime") or tr.get("runtime") or ep.get("runtime"))
+                    or not (td.get("vote_average") or tr.get("rating") or ep.get("rating"))
+                    or not (str(td.get("overview") or "").strip() or str(tr.get("overview") or "").strip() or str(ep.get("episode_overview") or "").strip())
+                    or not (str(td.get("name") or "").strip() or str(tr.get("title") or "").strip() or str(ep.get("episode_title") or "").strip())
+                    or not (td.get("air_date") or tr.get("first_aired") or tr.get("effective_release_date") or ep.get("air_date"))
+                    or not (td.get("still_path") or ep.get("episode_thumbnail_path"))
+                )
+                tvmaze_data = self._fetch_tvmaze_episode(ep) if has_tvmaze_gap else None
+
+                if not tmdb_data and not trakt_data and not tvmaze_data:
                     skipped += 1
                     continue
 
-                if self._update_episode(ep_tmdb_id, ep, tmdb_data or {}, trakt_data or {}, show_tmdb_id):
+                tvmaze_filled: list[str] = []
+                if self._update_episode(
+                    ep_tmdb_id,
+                    ep,
+                    td,
+                    tr,
+                    show_tmdb_id,
+                    tvmaze_data=tvmaze_data or {},
+                    tvmaze_filled_out=tvmaze_filled,
+                ):
                     refreshed += 1
+                    if tvmaze_filled:
+                        tvmaze_enriched += 1
                 else:
                     failed += 1
 
@@ -220,7 +248,7 @@ class StaleEpisodeRefreshWorker:
         elapsed = time.time() - start_time
         log(
             f"[StaleEpisodeRefresh] Pass complete in {elapsed:.1f}s — "
-            f"refreshed={refreshed}, skipped={skipped}, failed={failed}.",
+            f"refreshed={refreshed}, tvmaze_enriched={tvmaze_enriched}, skipped={skipped}, failed={failed}.",
             level=LOGINFO,
         )
 
@@ -230,20 +258,27 @@ class StaleEpisodeRefreshWorker:
 
     def _ensure_schema(self):
         """
-        Safely adds the metadata_refreshed_at column to the episodes table if
-        it doesn't already exist.  This is an additive migration — safe to run
-        on an existing database.
+        Safely adds metadata_refreshed_at to episodes and tvmaze_id to shows
+        if they do not already exist. Additive migrations — safe on existing DBs.
         """
         try:
             with sqlite3.connect(self.db_path, timeout=15) as conn:
-                conn.execute(
-                    "ALTER TABLE episodes ADD COLUMN metadata_refreshed_at INTEGER DEFAULT 0"
-                )
-                conn.commit()
-                log("[StaleEpisodeRefresh] Added metadata_refreshed_at column to episodes.", level=LOGINFO)
-        except sqlite3.OperationalError:
-            # Column already exists — this is expected after first run.
-            pass
+                try:
+                    conn.execute(
+                        "ALTER TABLE episodes ADD COLUMN metadata_refreshed_at INTEGER DEFAULT 0"
+                    )
+                    conn.commit()
+                    log("[StaleEpisodeRefresh] Added metadata_refreshed_at column to episodes.", level=LOGINFO)
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    conn.execute(
+                        "ALTER TABLE shows ADD COLUMN tvmaze_id INTEGER"
+                    )
+                    conn.commit()
+                    log("[StaleEpisodeRefresh] Added tvmaze_id column to shows.", level=LOGINFO)
+                except sqlite3.OperationalError:
+                    pass
         except Exception as exc:
             log(f"[StaleEpisodeRefresh] Schema migration error: {exc}", level=LOGERROR)
 
@@ -269,6 +304,11 @@ class StaleEpisodeRefreshWorker:
                         s.show_tmdb_id,
                         s.show_trakt_id,
                         s.slug,
+                        s.imdb_id AS show_imdb_id,
+                        s.tvdb_id AS show_tvdb_id,
+                        s.title AS show_title,
+                        s.year AS show_year,
+                        s.tvmaze_id AS show_tvmaze_id,
                         e.season,
                         e.episode_number,
                         e.runtime,
@@ -388,6 +428,44 @@ class StaleEpisodeRefreshWorker:
             )
             return None
 
+    def _is_tvmaze_enabled(self) -> bool:
+        """Checks whether a TVMaze client is configured and enabled in config DB."""
+        if self.tvmaze is None:
+            return False
+        try:
+            from resources.lib.config_handler import get_tvmaze_config
+            return bool(get_tvmaze_config(self.config_db_path).get("tvmaze_enabled", True))
+        except Exception as exc:
+            log(f"[StaleEpisodeRefresh] Error checking tvmaze_enabled config: {exc}", level=LOGDEBUG)
+            return False
+
+    def _fetch_tvmaze_episode(self, ep: dict) -> dict | None:
+        """
+        Fetches normalized TVMaze episode metadata using cached/show lookup by
+        IMDb -> TVDB -> title/year. Returns None if disabled or unavailable.
+        """
+        if not self._is_tvmaze_enabled():
+            return None
+        try:
+            return self.tvmaze.get_episode_for_show(
+                show_tmdb_id=ep.get("show_tmdb_id"),
+                season=ep.get("season"),
+                episode_number=ep.get("episode_number"),
+                imdb_id=ep.get("show_imdb_id"),
+                tvdb_id=ep.get("show_tvdb_id"),
+                title=ep.get("show_title"),
+                year=ep.get("show_year"),
+                cached_tvmaze_id=ep.get("show_tvmaze_id"),
+                db_path=self.db_path,
+            )
+        except Exception as exc:
+            log(
+                f"[StaleEpisodeRefresh] TVMaze fetch error show={ep.get('show_tmdb_id')} "
+                f"S{ep.get('season')}E{ep.get('episode_number')}: {exc}",
+                level=LOGWARNING,
+            )
+            return None
+
     def _update_episode(
         self,
         ep_tmdb_id: int,
@@ -395,51 +473,120 @@ class StaleEpisodeRefreshWorker:
         tmdb_data: dict,
         trakt_data: dict,
         show_tmdb_id: int,
+        tvmaze_data: dict | None = None,
+        tvmaze_filled_out: list[str] | None = None,
     ) -> bool:
         """
-        Merges TMDB + Trakt data into the existing episode row.
-        Priority: TMDB → Trakt → existing DB value.
+        Merges TMDB + Trakt + TVMaze data into the existing episode row.
+        Priority: TMDB → Trakt → TVMaze → existing DB value
+        (for thumbnails: TMDB still_path → existing DB value → TVMaze thumbnail).
         Only writes fields that were previously missing/default AND are now
         available from one of the sources so we never overwrite real data with nulls.
 
         Returns True on success.
         """
-        def _pick(primary, fallback, old_val, empty_check=lambda v: not v):
-            """Return the first non-empty value from primary, fallback, then old_val."""
-            if not empty_check(primary):
-                return primary
-            if not empty_check(fallback):
-                return fallback
-            return old_val
+        tvmaze_data = tvmaze_data or {}
 
-        # Runtime: TMDB first, Trakt fallback (Trakt stores it as 'runtime' too)
-        new_runtime  = _pick(tmdb_data.get("runtime"),      trakt_data.get("runtime"),    old.get("runtime"),      lambda v: not v)
-        # Rating: TMDB vote_average, Trakt rating
-        new_rating   = _pick(tmdb_data.get("vote_average"), trakt_data.get("rating"),     old.get("rating"),       lambda v: not v)
-        # Votes: TMDB vote_count, Trakt votes
-        new_votes    = _pick(tmdb_data.get("vote_count"),   trakt_data.get("votes"),      old.get("votes"),        lambda v: not v)
-        # Overview: TMDB overview, Trakt overview
-        new_overview = _pick(tmdb_data.get("overview"),     trakt_data.get("overview"),   old.get("episode_overview"), lambda v: not v or not str(v).strip())
-        # Title: TMDB name, Trakt title
-        new_title    = _pick(tmdb_data.get("name"),         trakt_data.get("title"),      old.get("episode_title"),    lambda v: not v or not str(v).strip())
+        def _pick(*vals, empty_check=lambda v: not v):
+            """Return the first non-empty value from ordered candidates."""
+            for val in vals:
+                if not empty_check(val):
+                    return val
+            return vals[-1] if vals else None
+
+        # Runtime: TMDB -> Trakt -> TVMaze -> existing DB value
+        new_runtime = _pick(
+            tmdb_data.get("runtime"),
+            trakt_data.get("runtime"),
+            tvmaze_data.get("runtime"),
+            old.get("runtime"),
+            empty_check=lambda v: not v,
+        )
+        # Rating: TMDB vote_average -> Trakt rating -> TVMaze rating -> existing DB value
+        new_rating = _pick(
+            tmdb_data.get("vote_average"),
+            trakt_data.get("rating"),
+            tvmaze_data.get("rating"),
+            old.get("rating"),
+            empty_check=lambda v: not v,
+        )
+        # Votes: TMDB vote_count -> Trakt votes -> existing DB value
+        new_votes = _pick(
+            tmdb_data.get("vote_count"),
+            trakt_data.get("votes"),
+            old.get("votes"),
+            empty_check=lambda v: not v,
+        )
+        # Overview: TMDB -> Trakt -> TVMaze -> existing DB value
+        new_overview = _pick(
+            tmdb_data.get("overview"),
+            trakt_data.get("overview"),
+            tvmaze_data.get("episode_overview"),
+            old.get("episode_overview"),
+            empty_check=lambda v: not v or not str(v).strip(),
+        )
+        # Title: TMDB -> Trakt -> TVMaze -> existing DB value
+        new_title = _pick(
+            tmdb_data.get("name"),
+            trakt_data.get("title"),
+            tvmaze_data.get("episode_title"),
+            old.get("episode_title"),
+            empty_check=lambda v: not v or not str(v).strip(),
+        )
 
         # External IDs: TMDB external_ids sub-object, then Trakt ids sub-object
         tmdb_ext_ids  = tmdb_data.get("external_ids") or {}
         trakt_ids     = trakt_data.get("ids") or {}
-        new_imdb_id   = _pick(tmdb_ext_ids.get("imdb_id"), trakt_ids.get("imdb"), old.get("imdb_id"), lambda v: not v)
-        new_tvdb_id   = _pick(tmdb_ext_ids.get("tvdb_id"), trakt_ids.get("tvdb"), old.get("tvdb_id"), lambda v: not v)
+        new_imdb_id   = _pick(tmdb_ext_ids.get("imdb_id"), trakt_ids.get("imdb"), old.get("imdb_id"), empty_check=lambda v: not v)
+        new_tvdb_id   = _pick(tmdb_ext_ids.get("tvdb_id"), trakt_ids.get("tvdb"), old.get("tvdb_id"), empty_check=lambda v: not v)
 
-        # Air date: TMDB first, Trakt fallback
-        raw_air_date = _pick(tmdb_data.get("air_date"), trakt_data.get("first_aired") or trakt_data.get("effective_release_date"), old.get("air_date"), lambda v: not v)
+        # Air date: TMDB -> Trakt -> TVMaze -> existing DB value
+        raw_air_date = _pick(
+            tmdb_data.get("air_date"),
+            trakt_data.get("first_aired") or trakt_data.get("effective_release_date"),
+            tvmaze_data.get("air_date"),
+            old.get("air_date"),
+            empty_check=lambda v: not v,
+        )
         new_air_date = raw_air_date[:10] if raw_air_date and len(raw_air_date) >= 10 else (raw_air_date or "")
 
-        # Episode still image (thumbnail) — TMDB only
-        still_path   = tmdb_data.get("still_path")
-        new_thumb    = (
-            f"https://image.tmdb.org/t/p/w300{still_path}"
-            if still_path
-            else old.get("episode_thumbnail_path")
-        )
+        # Episode still image (thumbnail): TMDB still_path -> existing DB value -> TVMaze still
+        still_path = tmdb_data.get("still_path")
+        if still_path:
+            new_thumb = f"https://image.tmdb.org/t/p/w300{still_path}"
+        elif old.get("episode_thumbnail_path"):
+            new_thumb = old.get("episode_thumbnail_path")
+        else:
+            new_thumb = tvmaze_data.get("episode_thumbnail_path")
+
+        tvmaze_filled: list[str] = []
+        if not tmdb_data.get("runtime") and not trakt_data.get("runtime") and not old.get("runtime") and tvmaze_data.get("runtime"):
+            tvmaze_filled.append("runtime")
+        if not tmdb_data.get("vote_average") and not trakt_data.get("rating") and not old.get("rating") and tvmaze_data.get("rating"):
+            tvmaze_filled.append("rating")
+        if (
+            not str(tmdb_data.get("overview") or "").strip()
+            and not str(trakt_data.get("overview") or "").strip()
+            and not str(old.get("episode_overview") or "").strip()
+            and str(tvmaze_data.get("episode_overview") or "").strip()
+        ):
+            tvmaze_filled.append("overview")
+        if (
+            not str(tmdb_data.get("name") or "").strip()
+            and not str(trakt_data.get("title") or "").strip()
+            and not str(old.get("episode_title") or "").strip()
+            and str(tvmaze_data.get("episode_title") or "").strip()
+        ):
+            tvmaze_filled.append("title")
+        if (
+            not tmdb_data.get("air_date")
+            and not (trakt_data.get("first_aired") or trakt_data.get("effective_release_date"))
+            and not old.get("air_date")
+            and tvmaze_data.get("air_date")
+        ):
+            tvmaze_filled.append("air_date")
+        if not still_path and not old.get("episode_thumbnail_path") and tvmaze_data.get("episode_thumbnail_path"):
+            tvmaze_filled.append("thumb")
 
         # If absolutely nothing changed, skip the full UPDATE but still stamp
         # the cooldown so this episode isn't re-queried for 7 days.
@@ -456,7 +603,7 @@ class StaleEpisodeRefreshWorker:
         )
         if unchanged:
             log(
-                f"[StaleEpisodeRefresh] No new data from TMDB or Trakt for "
+                f"[StaleEpisodeRefresh] No new data from TMDB, Trakt, or TVMaze for "
                 f"tmdb_id={ep_tmdb_id}; stamping cooldown.",
                 level=LOGDEBUG,
             )
@@ -508,12 +655,22 @@ class StaleEpisodeRefreshWorker:
                 )
                 conn.commit()
 
+            if tvmaze_filled:
+                if tvmaze_filled_out is not None:
+                    tvmaze_filled_out.extend(tvmaze_filled)
+                log(
+                    f"[TVMaze] Enriched show={show_tmdb_id} S{old['season']}E{old['episode_number']} "
+                    f"(tmdb_id={ep_tmdb_id}): filled={tvmaze_filled}",
+                    level=LOGINFO,
+                )
+
             log(
                 f"[StaleEpisodeRefresh] Updated tmdb_id={ep_tmdb_id} "
                 f"(show={show_tmdb_id} S{old['season']}E{old['episode_number']}) — "
                 f"runtime={new_runtime}, rating={new_rating}, votes={new_votes}, "
                 f"thumb={'yes' if new_thumb else 'no'}, "
-                f"imdb_id={new_imdb_id}, tvdb_id={new_tvdb_id}.",
+                f"imdb_id={new_imdb_id}, tvdb_id={new_tvdb_id}"
+                f"{f', tvmaze_filled={tvmaze_filled}' if tvmaze_filled else ''}.",
                 level=LOGDEBUG,
             )
             return True

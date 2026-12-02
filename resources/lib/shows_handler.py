@@ -9,10 +9,12 @@ def _format_tmdb_show_details(show_details, tmdb_handler):
     first_aired = show_details.get('first_air_date', '')
     year = int(first_aired.split('-')[0]) if first_aired and first_aired.split('-')[0].isdigit() else None
 
-    # Extract network, country, and IMDB ID from the TMDb response
+    # Extract network, country, and external IDs from the TMDb response
     network = show_details.get('networks', [{}])[0].get('name') if show_details.get('networks') else None
     country = show_details.get('origin_country', [None])[0] if show_details.get('origin_country') else None
-    imdb_id = show_details.get('external_ids', {}).get('imdb_id')
+    external_ids = show_details.get('external_ids', {}) or {}
+    imdb_id = external_ids.get('imdb_id')
+    tvdb_id = external_ids.get('tvdb_id')
 
     show_images = tmdb_handler.get_show_images_from_data(show_details)
 
@@ -34,7 +36,7 @@ def _format_tmdb_show_details(show_details, tmdb_handler):
         'landscape_path': show_images.get('landscape'),
         'genres': [genre['name'] for genre in show_details.get('genres', [])],
         # Fields not available from TMDb in this call are set to default/null values
-        'show_trakt_id': None, 'imdb_id': imdb_id, 'slug': None, 'last_updated': None, 'dropped': 0,
+        'show_trakt_id': None, 'imdb_id': imdb_id, 'tvdb_id': tvdb_id, 'slug': None, 'last_updated': None, 'dropped': 0,
         'trailer': None, 'certification': None, 'network': network, 'country': country,
         'seasons': []
     }
@@ -161,6 +163,13 @@ def handle_show_request(show_tmdb_id, user, tvshows_static_db_path, tvshows_dyna
                     return 404, "Show not found in local database or TMDb", "text/plain"
                 
                 formatted_show = _format_tmdb_show_details(show_details, tmdb_handler)
+                try:
+                    from resources.lib.config_handler import get_tvmaze_config
+                    if get_tvmaze_config().get("tvmaze_enabled"):
+                        from resources.lib.tvmaze_client import get_tvmaze_client
+                        get_tvmaze_client().enrich_show_episodes_in_memory(formatted_show, db_path=None)
+                except Exception as exc:
+                    log(f"[ShowsHandler] TVMaze live fallback enrichment error: {exc}", level=LOGDEBUG)
                 return 200, json.dumps(formatted_show), "application/json"
             
             show_result = dict(show_data)
@@ -209,7 +218,15 @@ def handle_show_request(show_tmdb_id, user, tvshows_static_db_path, tvshows_dyna
                     seasons_dict[season_number]['episodes'].append(episode_dict)
             
             show_result['seasons'] = sorted(list(seasons_dict.values()), key=lambda s: s['season'])
-            
+
+            try:
+                from resources.lib.config_handler import get_tvmaze_config
+                if get_tvmaze_config().get("tvmaze_enabled"):
+                    from resources.lib.tvmaze_client import get_tvmaze_client
+                    get_tvmaze_client().enrich_show_episodes_in_memory(show_result, db_path=tvshows_static_db_path)
+            except Exception as exc:
+                log(f"[ShowsHandler] TVMaze DB fallback enrichment error: {exc}", level=LOGDEBUG)
+
             # Check if we need to fetch/sync fanart
             try:
                 from resources.lib.config_handler import get_fanart_config
