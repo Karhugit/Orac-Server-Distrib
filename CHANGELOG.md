@@ -4,6 +4,14 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.3] - 2026-12-05
+
+### Fixed
+- **TorBox Stream & Download Resolution (`debrid_resolver.py`)** — Switched `POST /v1/api/torrents/createtorrent` in `resolve_torbox()` and `_resolve_torbox_detailed()` from JSON to form data (`data={'magnet': ...}`) via a shared `_torbox_createtorrent()` helper, fixing TorBox resolve `404` failures.
+
+### Improved
+- **TorBox Resolver Diagnostic Logging (`debrid_resolver.py`)** — Added `WARNING` logs with TorBox's HTTP status, `error`, and `detail` whenever `createtorrent`, file matching (`mylist`), or `requestdl` fails.
+
 ## [1.6.2] - 2026-12-03
 
 ### Added

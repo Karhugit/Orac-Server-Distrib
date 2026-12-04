@@ -283,24 +283,62 @@ def check_all_debrids_parallel(hashes, cfg, timeout=4):
 # STREAM RESOLVERS
 # =====================================================================
 
+def _torbox_createtorrent(magnet_url, token, timeout=15):
+    """Posts a magnet to TorBox /createtorrent as form data and returns (torrent_id, error_msg)."""
+    headers = {'Authorization': f'Bearer {token}'}
+    add_res = requests.post(
+        'https://api.torbox.app/v1/api/torrents/createtorrent',
+        data={'magnet': magnet_url},
+        headers=headers,
+        timeout=timeout,
+    )
+    try:
+        data = add_res.json()
+    except ValueError:
+        err = f"TorBox createtorrent HTTP {add_res.status_code}: non-JSON response ({add_res.text[:200]})"
+        log(f"[DebridResolver] {err}", level=LOGWARNING)
+        return None, err
+
+    if add_res.status_code >= 400 or not data.get('success'):
+        detail = data.get('detail') or data.get('error') or 'TorBox add failed'
+        log(
+            f"[DebridResolver] TorBox createtorrent failed (HTTP {add_res.status_code}): "
+            f"error={data.get('error')}, detail={data.get('detail')}",
+            level=LOGWARNING,
+        )
+        return None, detail
+
+    torrent_id = (data.get('data') or {}).get('torrent_id')
+    if not torrent_id:
+        log(
+            f"[DebridResolver] TorBox createtorrent returned no torrent_id (HTTP {add_res.status_code}): "
+            f"detail={data.get('detail')}",
+            level=LOGWARNING,
+        )
+        return None, 'TorBox returned no torrent_id'
+
+    return torrent_id, None
+
+
 def resolve_torbox(magnet_url, info_hash, token, title="", season=None, episode=None, timeout=15, air_date=None, show_number=None):
     """Unrestricts a magnet on TorBox and returns direct streaming URL."""
     try:
-        headers = {'Authorization': f'Bearer {token}'}
-        add_res = requests.post('https://api.torbox.app/v1/api/torrents/createtorrent', json={'magnet': magnet_url}, headers=headers, timeout=timeout)
-        data = add_res.json()
-        if not data.get('success'):
-            return None
-        torrent_id = data.get('data', {}).get('torrent_id')
+        torrent_id, _ = _torbox_createtorrent(magnet_url, token, timeout=timeout)
         if not torrent_id:
             return None
 
+        headers = {'Authorization': f'Bearer {token}'}
         info_res = requests.get(f'https://api.torbox.app/v1/api/torrents/mylist?id={torrent_id}', headers=headers, timeout=timeout)
         info_data = info_res.json().get('data', {})
         files = info_data.get('files', []) if isinstance(info_data, dict) else (info_data[0].get('files', []) if info_data else [])
 
         candidates = [f for f in files if f.get('short_name', '').lower().endswith(VIDEO_EXTENSIONS)]
         if not candidates:
+            log(
+                f"[DebridResolver] TorBox resolve failed for torrent_id={torrent_id}: "
+                f"no video files found (total_files={len(files)})",
+                level=LOGWARNING,
+            )
             return None
 
         if season is not None and episode is not None:
@@ -309,6 +347,11 @@ def resolve_torbox(magnet_url, info_hash, token, title="", season=None, episode=
             candidates.sort(key=lambda x: x.get('size', 0), reverse=True)
 
         if not candidates:
+            log(
+                f"[DebridResolver] TorBox resolve failed for torrent_id={torrent_id}: "
+                f"no video file matched S{season}E{episode}",
+                level=LOGWARNING,
+            )
             return None
 
         file_id = candidates[0]['id']
@@ -316,7 +359,17 @@ def resolve_torbox(magnet_url, info_hash, token, title="", season=None, episode=
             f'https://api.torbox.app/v1/api/torrents/requestdl?token={token}&torrent_id={torrent_id}&file_id={file_id}',
             timeout=timeout
         )
-        return down_res.json().get('data')
+        down_data = down_res.json()
+        stream_url = down_data.get('data') if isinstance(down_data, dict) else None
+        if not stream_url or (isinstance(down_data, dict) and down_data.get('success') is False):
+            log(
+                f"[DebridResolver] TorBox requestdl failed (HTTP {down_res.status_code}) for torrent_id={torrent_id}, "
+                f"file_id={file_id}: error={down_data.get('error') if isinstance(down_data, dict) else None}, "
+                f"detail={down_data.get('detail') if isinstance(down_data, dict) else down_data}",
+                level=LOGWARNING,
+            )
+            return None
+        return stream_url
     except Exception as e:
         log(f"[DebridResolver] TorBox resolve error: {e}", level=LOGERROR)
         return None
@@ -378,14 +431,9 @@ def _resolve_torbox_detailed(magnet_url, info_hash, token, title="", season=None
     if not token or token == 'empty_setting':
         return {'success': False, 'error': 'TorBox token not configured'}
     try:
-        headers = {'Authorization': f'Bearer {token}'}
-        add_res = requests.post('https://api.torbox.app/v1/api/torrents/createtorrent', json={'magnet': magnet_url}, headers=headers, timeout=timeout)
-        data = add_res.json()
-        if not data.get('success'):
-            return {'success': False, 'error': data.get('detail') or data.get('error') or 'TorBox add failed'}
-        torrent_id = data.get('data', {}).get('torrent_id')
+        torrent_id, err = _torbox_createtorrent(magnet_url, token, timeout=timeout)
         if not torrent_id:
-            return {'success': False, 'error': 'TorBox returned no torrent_id'}
+            return {'success': False, 'error': err or 'TorBox add failed'}
         return _check_torbox_status(str(torrent_id), token, season=season, episode=episode, timeout=timeout, air_date=air_date, show_number=show_number)
     except Exception as e:
         log(f"[DebridResolver] TorBox download resolve error: {e}", level=LOGERROR)
