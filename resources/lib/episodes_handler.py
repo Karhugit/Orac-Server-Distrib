@@ -287,6 +287,54 @@ def get_next_episodes(
                 r["episode_landscape_path"] = format_image_url(r.get("episode_landscape_path"), "w1280")
                 r["episode_thumbnail_path"] = format_image_url(r.get("episode_thumbnail_path"), "w780")
 
+            if results:
+                local_keys = set()
+                if config_db_path:
+                    try:
+                        import os as _os
+                        with db_connect(config_db_path) as cfg_conn:
+                            dl_rows = cfg_conn.execute(
+                                """
+                                SELECT tmdb_id, season, episode, dest_path FROM downloads
+                                WHERE media_type = 'episode' AND status = 'completed'
+                                  AND tmdb_id IS NOT NULL AND season IS NOT NULL AND episode IS NOT NULL
+                                """
+                            ).fetchall()
+                            for t_id, s_num, e_num, d_path in dl_rows:
+                                if d_path and _os.path.isfile(d_path):
+                                    try:
+                                        local_keys.add((int(t_id), int(s_num), int(e_num)))
+                                    except (ValueError, TypeError):
+                                        pass
+                            try:
+                                lib_rows = cfg_conn.execute(
+                                    """
+                                    SELECT tmdb_id, season, episode, path FROM local_media_library
+                                    WHERE media_type IN ('episode', 'show')
+                                      AND tmdb_id IS NOT NULL AND season IS NOT NULL AND episode IS NOT NULL
+                                    """
+                                ).fetchall()
+                                for t_id, s_num, e_num, l_path in lib_rows:
+                                    if l_path and _os.path.isfile(l_path):
+                                        try:
+                                            local_keys.add((int(t_id), int(s_num), int(e_num)))
+                                        except (ValueError, TypeError):
+                                            pass
+                            except Exception:
+                                pass
+                    except Exception as _e:
+                        log(f"[Orac] Next episodes local download lookup failed: {_e}", level=LOGDEBUG)
+                for r in results:
+                    try:
+                        key = (
+                            int(r.get("show_tmdb_id") or r.get("tmdb_id") or 0),
+                            int(r.get("season") or 0),
+                            int(r.get("episode_number") or 0),
+                        )
+                        r["has_local_download"] = key in local_keys
+                    except (ValueError, TypeError):
+                        r["has_local_download"] = False
+
             return results
 
     except Exception as e:

@@ -4,6 +4,12 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.4] - 2026-12-05
+
+### Added
+- **Next Episodes Auto-Prefetch Worker & Web UI (`nextep_prefetcher.py`, `download_manager.py`, `http_server.py`, `index.html`)** — Added background prefetching of upcoming Next Episodes ordered by recency with configurable minimum quality (no max cap), total GB storage cap, watched auto-deletion (`>= 80%` watched or show dropped/watched, strictly preserving manual downloads), and Web UI controls/status in the Downloads tab.
+- **Instant Zero-Scrape Lookup & Next Episodes Download Tagging (`episodes_handler.py`, `http_server.py`, `download_manager.py`)** — Added `GET /api/local/prefetch_lookup`, `GET/POST /api/prefetch/config`, `POST /api/prefetch/run`, `POST /api/prefetch/clear`, `has_local_download` tagging on `GET /next_episodes`, `local_media_library` fallback checks, and `hidden_from_queue` archiving so clicking **Clear Finished** hides completed auto-prefetches from the queue without causing re-downloads or losing cap/cleanup tracking.
+
 ## [1.6.3] - 2026-12-05
 
 ### Fixed

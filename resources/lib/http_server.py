@@ -279,8 +279,16 @@ def app_factory(
                 config_db_path=application.state.config_db_path,
                 local_library_watcher=getattr(application.state, 'local_library_watcher', None),
             )
+            try:
+                from resources.lib.nextep_prefetcher import NextEpisodePrefetcher
+                application.state.nextep_prefetcher = NextEpisodePrefetcher(application.state)
+                application.state.nextep_prefetcher.start()
+            except Exception as _pe:
+                application.state.nextep_prefetcher = None
+                log(f'[Orac] Error starting NextEpisodePrefetcher: {_pe}', level=LOGERROR)
         except Exception as _e:
             application.state.download_manager = None
+            application.state.nextep_prefetcher = None
             log(f'[Orac] Error starting DownloadManager: {_e}', level=LOGERROR)
 
         # Startup Anime Dual-Indexing Bridge dataset sync (Manami + AniBridge + local overrides)
@@ -375,6 +383,8 @@ def app_factory(
             application.state.stale_refresh_worker.stop()
         if getattr(application.state, 'local_library_watcher', None):
             application.state.local_library_watcher.stop()
+        if getattr(application.state, 'nextep_prefetcher', None):
+            application.state.nextep_prefetcher.stop()
         if getattr(application.state, 'download_manager', None):
             application.state.download_manager.stop()
         log("[Orac] Setup teardown complete", level=LOGINFO)
@@ -3853,6 +3863,9 @@ def app_factory(
                 app.state.trakt_handler, app.state.tmdb_handler, watched_type, int(watched_tmdb_id), show_trakt_id, int(season), int(episode),
                 percent_watched=percent, username=username
             )
+            prefetcher = getattr(app.state, 'nextep_prefetcher', None)
+            if prefetcher:
+                prefetcher.on_episode_watched(int(watched_tmdb_id), int(season), int(episode), percent_watched=percent)
             return Response(status_code=204)
         elif watched_type == "movie":
             movie_tmdb_id = query.get("tmdb_id", [None])[0]
@@ -3873,6 +3886,9 @@ def app_factory(
             mark_tvshow_watched(
                 app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.trakt_update_queue_path, app.state.trakt_handler, app.state.tmdb_handler, int(watched_tmdb_id), percent_watched=percent, username=username
             )
+            prefetcher = getattr(app.state, 'nextep_prefetcher', None)
+            if prefetcher:
+                prefetcher.on_show_dropped_or_watched(int(watched_tmdb_id))
             return Response(status_code=204)
         return Response(status_code=400)
 
@@ -3884,6 +3900,9 @@ def app_factory(
             return PlainTextResponse("Missing tmdb_id", status_code=400)
         username = await get_t_user(app)
         drop_tvshow(app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.trakt_update_queue_path, app.state.trakt_handler, int(watched_tmdb_id), username=username, config_db_path=getattr(app.state, 'config_db_path', None))
+        prefetcher = getattr(app.state, 'nextep_prefetcher', None)
+        if prefetcher:
+            prefetcher.on_show_dropped_or_watched(int(watched_tmdb_id))
         return Response(status_code=204)
 
     @app.put("/add_to_list")
@@ -4750,6 +4769,61 @@ def app_factory(
         dm = _get_dm()
         res = await asyncio.to_thread(dm.delete_download, job_id, delete_file)
         return JSONResponse(status_code=200 if res.get("success") else 404, content=res)
+
+    @app.get("/api/local/prefetch_lookup")
+    async def api_local_prefetch_lookup(
+        tmdb_id: int = Query(...),
+        season: int = Query(...),
+        episode: int = Query(...),
+    ):
+        dm = getattr(app.state, "download_manager", None)
+        if not dm:
+            return JSONResponse(status_code=200, content={"found": False})
+        res = await asyncio.to_thread(dm.get_completed_local_episode, tmdb_id, season, episode)
+        return JSONResponse(status_code=200, content=res or {"found": False})
+
+    @app.get("/api/prefetch/config")
+    async def api_prefetch_get_config():
+        prefetcher = getattr(app.state, "nextep_prefetcher", None)
+        if prefetcher:
+            return JSONResponse(status_code=200, content={"success": True, **prefetcher.get_status()})
+        from resources.lib.nextep_prefetcher import get_prefetch_config
+        cfg = get_prefetch_config(app.state.config_db_path)
+        return JSONResponse(status_code=200, content={"success": True, "config": cfg, "used_bytes": 0, "used_gb": 0.0, "cap_gb": cfg["max_gb"], "running": False})
+
+    @app.post("/api/prefetch/config")
+    async def api_prefetch_save_config(request: Request):
+        body = await request.json()
+        from resources.lib.nextep_prefetcher import save_prefetch_config
+        cfg = await asyncio.to_thread(save_prefetch_config, body if isinstance(body, dict) else {}, app.state.config_db_path)
+        prefetcher = getattr(app.state, "nextep_prefetcher", None)
+        if prefetcher and cfg.get("enabled"):
+            prefetcher.trigger_sweep(delay_seconds=0.5)
+        status = prefetcher.get_status() if prefetcher else {"config": cfg}
+        return JSONResponse(status_code=200, content={"success": True, **status})
+
+    @app.post("/api/prefetch/run")
+    async def api_prefetch_run():
+        prefetcher = getattr(app.state, "nextep_prefetcher", None)
+        if not prefetcher:
+            return JSONResponse(status_code=503, content={"success": False, "error": "Auto-prefetcher is not initialized"})
+        if prefetcher._sweep_lock.locked():
+            return JSONResponse(status_code=200, content={"success": True, "started": False, "message": "Prefetch sweep already running"})
+        threading.Thread(
+            target=prefetcher.run_sweep,
+            kwargs={"force": True},
+            daemon=True,
+            name="ManualPrefetchSweep",
+        ).start()
+        return JSONResponse(status_code=200, content={"success": True, "started": True})
+
+    @app.post("/api/prefetch/clear")
+    async def api_prefetch_clear():
+        dm = _get_dm()
+        deleted = await asyncio.to_thread(dm.delete_all_prefetches)
+        prefetcher = getattr(app.state, "nextep_prefetcher", None)
+        status = prefetcher.get_status() if prefetcher else None
+        return JSONResponse(status_code=200, content={"success": True, "deleted": deleted, "status": status})
 
     # Serve static UI files at /web
     # The directory needs to exist to mount properly

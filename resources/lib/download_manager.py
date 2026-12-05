@@ -150,6 +150,12 @@ class DownloadManager:
                 );
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);")
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(downloads)").fetchall()}
+            if "auto_prefetch" not in cols:
+                conn.execute("ALTER TABLE downloads ADD COLUMN auto_prefetch INTEGER DEFAULT 0")
+            if "hidden_from_queue" not in cols:
+                conn.execute("ALTER TABLE downloads ADD COLUMN hidden_from_queue INTEGER DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_downloads_episode ON downloads(media_type, tmdb_id, season, episode, status);")
             conn.commit()
 
     def _recover_interrupted_jobs(self):
@@ -279,6 +285,11 @@ class DownloadManager:
             mode = "cloud_and_local"
 
         keep_in_cloud = 1 if payload.get("keep_in_cloud", True) else 0
+        auto_prefetch = 1 if payload.get("auto_prefetch") else 0
+        try:
+            estimated_bytes = max(0, int(payload.get("estimated_bytes") or 0))
+        except (ValueError, TypeError):
+            estimated_bytes = 0
         folder_slot = str(payload.get("folder_slot") or "").strip() or None
         custom_dest_dir = (payload.get("dest_dir") or "").strip() or None
 
@@ -302,15 +313,15 @@ class DownloadManager:
                 INSERT INTO downloads (
                     id, title, year, media_type, tmdb_id, season, episode,
                     provider, release_name, quality, magnet, info_hash,
-                    mode, keep_in_cloud, stream_url, folder_slot, dest_dir,
-                    status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                    mode, keep_in_cloud, auto_prefetch, stream_url, folder_slot, dest_dir,
+                    total_bytes, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
                 """,
                 (
                     job_id, title, year, media_type, tmdb_id, season, episode,
                     provider, release_name, quality, magnet, info_hash,
-                    mode, keep_in_cloud, stream_url or None, folder_slot, dest_dir,
-                    now, now,
+                    mode, keep_in_cloud, auto_prefetch, stream_url or None, folder_slot, dest_dir,
+                    estimated_bytes, now, now,
                 ),
             )
             conn.commit()
@@ -322,14 +333,27 @@ class DownloadManager:
     def list_downloads(self) -> List[Dict[str, Any]]:
         with db_connect(self.config_db_path) as conn:
             conn.row_factory = lambda c, r: {col[0]: r[i] for i, col in enumerate(c.description)}
-            rows = conn.execute("SELECT * FROM downloads ORDER BY created_at DESC LIMIT 100").fetchall()
-        return [self._row_to_dict(r) for r in rows]
+            rows = conn.execute(
+                "SELECT * FROM downloads WHERE COALESCE(hidden_from_queue, 0) = 0 ORDER BY created_at DESC LIMIT 100"
+            ).fetchall()
+        items = []
+        for r in rows:
+            d = self._row_to_dict(r)
+            if isinstance(d, dict):
+                d["auto_prefetch"] = bool(r.get("auto_prefetch"))
+            items.append(d)
+        return items
 
     def get_download(self, job_id: str) -> Optional[Dict[str, Any]]:
         with db_connect(self.config_db_path) as conn:
             conn.row_factory = lambda c, r: {col[0]: r[i] for i, col in enumerate(c.description)}
             row = conn.execute("SELECT * FROM downloads WHERE id = ?", (job_id,)).fetchone()
-        return self._row_to_dict(row) if row else None
+        if not row:
+            return None
+        d = self._row_to_dict(row)
+        if isinstance(d, dict):
+            d["auto_prefetch"] = bool(row.get("auto_prefetch"))
+        return d
 
     def _update_job(self, job_id: str, **fields):
         if not fields:
@@ -396,6 +420,12 @@ class DownloadManager:
         job = self.get_download(job_id)
         if not job:
             return {"success": False, "error": "Download not found"}
+        if not delete_file and job["status"] == "completed" and job.get("auto_prefetch"):
+            with db_connect(self.config_db_path) as conn:
+                conn.execute("UPDATE downloads SET hidden_from_queue = 1 WHERE id = ?", (job_id,))
+                conn.commit()
+            self._live_stats.pop(job_id, None)
+            return {"success": True}
         if job["status"] in ("downloading", "resolving", "cloud_pending"):
             self.cancel_download(job_id)
         if delete_file and job.get("dest_path") and os.path.exists(job["dest_path"]):
@@ -411,10 +441,258 @@ class DownloadManager:
 
     def clear_completed(self) -> int:
         with db_connect(self.config_db_path) as conn:
-            cur = conn.execute("DELETE FROM downloads WHERE status IN ('completed', 'cancelled', 'failed')")
-            count = cur.rowcount
+            cur_arch = conn.execute(
+                "UPDATE downloads SET hidden_from_queue = 1 "
+                "WHERE status = 'completed' AND auto_prefetch = 1 AND COALESCE(hidden_from_queue, 0) = 0"
+            )
+            archived_count = cur_arch.rowcount
+            cur_del = conn.execute(
+                "DELETE FROM downloads "
+                "WHERE status IN ('cancelled', 'failed') OR (status = 'completed' AND COALESCE(auto_prefetch, 0) = 0)"
+            )
+            deleted_count = cur_del.rowcount
             conn.commit()
+        return archived_count + deleted_count
+
+    # ------------------------------------------------------------------
+    # NEXT EPISODES AUTO-PREFETCH HELPERS
+    # ------------------------------------------------------------------
+    def has_active_or_completed_episode(self, tmdb_id: int, season: int, episode: int) -> bool:
+        """Returns True if the episode is queued/active/paused or already exists on disk as completed."""
+        with db_connect(self.config_db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT status, dest_path FROM downloads
+                WHERE media_type = 'episode' AND tmdb_id = ? AND season = ? AND episode = ?
+                  AND status IN ('queued', 'resolving', 'cloud_pending', 'downloading', 'paused', 'completed')
+                """,
+                (int(tmdb_id), int(season), int(episode)),
+            ).fetchall()
+            for status, dest_path in rows:
+                if status != "completed":
+                    return True
+                if dest_path and os.path.isfile(dest_path):
+                    return True
+            try:
+                lib_rows = conn.execute(
+                    """
+                    SELECT path FROM local_media_library
+                    WHERE media_type IN ('episode', 'show') AND tmdb_id = ? AND season = ? AND episode = ?
+                    """,
+                    (int(tmdb_id), int(season), int(episode)),
+                ).fetchall()
+                for (lib_path,) in lib_rows:
+                    if lib_path and os.path.isfile(lib_path):
+                        return True
+            except Exception:
+                pass
+        return False
+
+    def get_completed_local_episode(self, tmdb_id: int, season: int, episode: int) -> Optional[Dict[str, Any]]:
+        """Returns local file + stream metadata for a completed downloaded episode if the file exists on disk."""
+        from urllib.parse import quote
+        with db_connect(self.config_db_path) as conn:
+            conn.row_factory = lambda c, r: {col[0]: r[i] for i, col in enumerate(c.description)}
+            rows = conn.execute(
+                """
+                SELECT * FROM downloads
+                WHERE media_type = 'episode' AND tmdb_id = ? AND season = ? AND episode = ?
+                  AND status = 'completed'
+                ORDER BY completed_at DESC, updated_at DESC
+                LIMIT 5
+                """,
+                (int(tmdb_id), int(season), int(episode)),
+            ).fetchall()
+            for row in rows:
+                dest_path = row.get("dest_path")
+                if dest_path and os.path.isfile(dest_path):
+                    try:
+                        file_size = os.path.getsize(dest_path)
+                    except OSError:
+                        file_size = row.get("total_bytes") or 0
+                    norm_path = os.path.normpath(dest_path)
+                    return {
+                        "found": True,
+                        "job_id": row.get("id"),
+                        "tmdb_id": row.get("tmdb_id"),
+                        "season": row.get("season"),
+                        "episode": row.get("episode"),
+                        "title": row.get("title"),
+                        "release_name": row.get("release_name") or os.path.basename(norm_path),
+                        "quality": row.get("quality") or "",
+                        "provider": row.get("provider") or "Local Download",
+                        "file_path": norm_path,
+                        "file_size": file_size,
+                        "auto_prefetch": bool(row.get("auto_prefetch")),
+                        "stream_url": f"/api/local_folders/stream?file={quote(norm_path, safe='')}",
+                    }
+            try:
+                lib_rows = conn.execute(
+                    """
+                    SELECT path, file_size, parsed_title, resolution FROM local_media_library
+                    WHERE media_type IN ('episode', 'show') AND tmdb_id = ? AND season = ? AND episode = ?
+                    ORDER BY last_scanned DESC
+                    LIMIT 5
+                    """,
+                    (int(tmdb_id), int(season), int(episode)),
+                ).fetchall()
+                for row in lib_rows:
+                    lib_path = row.get("path")
+                    if lib_path and os.path.isfile(lib_path):
+                        try:
+                            file_size = os.path.getsize(lib_path)
+                        except OSError:
+                            file_size = row.get("file_size") or 0
+                        norm_path = os.path.normpath(lib_path)
+                        return {
+                            "found": True,
+                            "job_id": None,
+                            "tmdb_id": int(tmdb_id),
+                            "season": int(season),
+                            "episode": int(episode),
+                            "title": row.get("parsed_title") or "",
+                            "release_name": os.path.basename(norm_path),
+                            "quality": row.get("resolution") or "",
+                            "provider": "Orac Local",
+                            "file_path": norm_path,
+                            "file_size": file_size,
+                            "auto_prefetch": False,
+                            "stream_url": f"/api/local_folders/stream?file={quote(norm_path, safe='')}",
+                        }
+            except Exception:
+                pass
+        return None
+
+    def get_completed_episode_keys(self) -> set:
+        """Returns a set of (tmdb_id, season, episode) tuples for completed local episode downloads."""
+        keys = set()
+        with db_connect(self.config_db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT tmdb_id, season, episode, dest_path FROM downloads
+                WHERE media_type = 'episode' AND status = 'completed'
+                  AND tmdb_id IS NOT NULL AND season IS NOT NULL AND episode IS NOT NULL
+                """
+            ).fetchall()
+            for tmdb_id, season, episode, dest_path in rows:
+                if dest_path and os.path.isfile(dest_path):
+                    try:
+                        keys.add((int(tmdb_id), int(season), int(episode)))
+                    except (ValueError, TypeError):
+                        pass
+            try:
+                lib_rows = conn.execute(
+                    """
+                    SELECT tmdb_id, season, episode, path FROM local_media_library
+                    WHERE media_type IN ('episode', 'show')
+                      AND tmdb_id IS NOT NULL AND season IS NOT NULL AND episode IS NOT NULL
+                    """
+                ).fetchall()
+                for tmdb_id, season, episode, lib_path in lib_rows:
+                    if lib_path and os.path.isfile(lib_path):
+                        try:
+                            keys.add((int(tmdb_id), int(season), int(episode)))
+                        except (ValueError, TypeError):
+                            pass
+            except Exception:
+                pass
+        return keys
+
+    def get_prefetch_active_or_completed_count(self) -> int:
+        """Counts active or completed-on-disk auto-prefetch downloads regardless of hidden_from_queue."""
+        count = 0
+        with db_connect(self.config_db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT status, dest_path FROM downloads
+                WHERE auto_prefetch = 1
+                  AND status IN ('queued', 'resolving', 'cloud_pending', 'downloading', 'paused', 'completed')
+                """
+            ).fetchall()
+        for status, dest_path in rows:
+            if status != "completed":
+                count += 1
+            elif dest_path and os.path.isfile(dest_path):
+                count += 1
         return count
+
+    def get_prefetch_storage_bytes(self) -> int:
+        """Returns total bytes currently used or reserved by active/completed auto-prefetch downloads."""
+        total = 0
+        with db_connect(self.config_db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT status, dest_path, total_bytes, downloaded_bytes FROM downloads
+                WHERE auto_prefetch = 1
+                  AND status IN ('completed', 'queued', 'resolving', 'cloud_pending', 'downloading', 'paused')
+                """
+            ).fetchall()
+        for status, dest_path, total_bytes, downloaded_bytes in rows:
+            if status == "completed" and dest_path and os.path.isfile(dest_path):
+                try:
+                    total += os.path.getsize(dest_path)
+                    continue
+                except OSError:
+                    pass
+            total += int(total_bytes or downloaded_bytes or 0)
+        return total
+
+    def _remove_from_local_library(self, dest_path: Optional[str]):
+        """Removes a deleted download file entry from local_media_library if present."""
+        if not dest_path:
+            return
+        try:
+            norm_path = os.path.normpath(dest_path)
+            with db_connect(self.config_db_path) as conn:
+                conn.execute(
+                    "DELETE FROM local_media_library WHERE path = ? OR path = ?",
+                    (dest_path, norm_path),
+                )
+                conn.commit()
+        except Exception as e:
+            log(f"[DownloadManager] Could not remove {dest_path} from local_media_library: {e}", level=LOGDEBUG)
+
+    def _delete_prefetch_rows(self, rows: List[tuple]) -> int:
+        deleted = 0
+        for job_id, dest_path in rows:
+            res = self.delete_download(job_id, delete_file=True)
+            self._remove_from_local_library(dest_path)
+            if res.get("success"):
+                deleted += 1
+        return deleted
+
+    def delete_prefetch_for_episode(self, tmdb_id: int, season: int, episode: int) -> int:
+        """Deletes ONLY auto_prefetch=1 jobs/files for the given episode. Never deletes manual downloads."""
+        with db_connect(self.config_db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, dest_path FROM downloads
+                WHERE auto_prefetch = 1 AND media_type = 'episode'
+                  AND tmdb_id = ? AND season = ? AND episode = ?
+                """,
+                (int(tmdb_id), int(season), int(episode)),
+            ).fetchall()
+        return self._delete_prefetch_rows(rows)
+
+    def delete_prefetch_for_show(self, tmdb_id: int) -> int:
+        """Deletes ONLY auto_prefetch=1 jobs/files for all episodes of the given show."""
+        with db_connect(self.config_db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, dest_path FROM downloads
+                WHERE auto_prefetch = 1 AND media_type = 'episode' AND tmdb_id = ?
+                """,
+                (int(tmdb_id),),
+            ).fetchall()
+        return self._delete_prefetch_rows(rows)
+
+    def delete_all_prefetches(self) -> int:
+        """Deletes ALL auto_prefetch=1 jobs/files while preserving manual downloads (auto_prefetch=0)."""
+        with db_connect(self.config_db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, dest_path FROM downloads WHERE auto_prefetch = 1"
+            ).fetchall()
+        return self._delete_prefetch_rows(rows)
 
     # ------------------------------------------------------------------
     # WORKER DISPATCH & EXECUTION

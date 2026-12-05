@@ -2295,6 +2295,51 @@
              TAB 5B: DOWNLOADS QUEUE & HISTORY
         ===================================================================== -->
         <section id="tab-downloads" class="tab-pane">
+            <div class="glass-panel" style="margin-bottom: 1.25rem;">
+                <div class="panel-title" style="justify-content: space-between; flex-wrap: wrap; gap: 0.75rem;">
+                    <div style="display: flex; align-items: center; gap: 0.6rem;">
+                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"></path><path d="m16.2 7.8 2.9-2.9"></path><path d="M18 12h4"></path><path d="m16.2 16.2 2.9 2.9"></path><path d="M12 18v4"></path><path d="m4.9 19.1 2.9-2.9"></path><path d="M2 12h4"></path><path d="m4.9 4.9 2.9 2.9"></path></svg>
+                        <span>Next Episodes Auto-Prefetch</span>
+                        <span id="prefetch-status-pill" class="badge neutral" style="font-size: 0.72rem;">Disabled</span>
+                    </div>
+                    <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                        <button type="button" class="action-btn scrape" onclick="savePrefetchConfig()" style="padding: 0.45rem 0.9rem; font-size: 0.8rem;">💾 Save</button>
+                        <button type="button" class="btn-secondary" onclick="runPrefetchNow()" style="padding: 0.45rem 0.9rem; font-size: 0.8rem;">▶ Run Sweep Now</button>
+                        <button type="button" class="btn-secondary" onclick="clearAllPrefetched()" style="padding: 0.45rem 0.9rem; font-size: 0.8rem; color: #fb7185;">🗑 Clear Prefetched</button>
+                    </div>
+                </div>
+                <p style="margin: 0 0 1rem 0; font-size: 0.82rem; color: var(--text-muted);">
+                    Automatically scrapes cached Debrid sources for all shows in your <strong>Next Episodes</strong> list (most recently watched first) and downloads them locally for instant zero-scrape playback in Kodi. Manual downloads are never touched by auto-delete or Clear Prefetched.
+                </p>
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.9rem; align-items: end; margin-bottom: 0.9rem;">
+                    <label style="display: flex; align-items: center; gap: 0.55rem; font-size: 0.85rem; color: var(--text-main); cursor: pointer; padding: 0.45rem 0;">
+                        <input type="checkbox" id="prefetch-enabled" style="width: 16px; height: 16px; accent-color: #38bdf8;">
+                        <span>Enable Auto-Prefetch</span>
+                    </label>
+                    <label style="display: flex; align-items: center; gap: 0.55rem; font-size: 0.85rem; color: var(--text-main); cursor: pointer; padding: 0.45rem 0;">
+                        <input type="checkbox" id="prefetch-auto-delete" checked style="width: 16px; height: 16px; accent-color: #38bdf8;">
+                        <span>Auto-delete watched episodes</span>
+                    </label>
+                    <div>
+                        <label for="prefetch-min-quality" style="display: block; font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.3rem;">Minimum Quality (no max limit)</label>
+                        <select id="prefetch-min-quality" style="width: 100%; background: rgba(15, 23, 42, 0.75); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 0.45rem; padding: 0.45rem 0.65rem; font-size: 0.85rem;">
+                            <option value="any">Any Quality</option>
+                            <option value="720p">720p+</option>
+                            <option value="1080p" selected>1080p+</option>
+                            <option value="4k">4K Only</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="prefetch-max-gb" style="display: block; font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.3rem;">Storage Cap (GB)</label>
+                        <input type="number" id="prefetch-max-gb" min="0" step="1" value="50" style="width: 100%; background: rgba(15, 23, 42, 0.75); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 0.45rem; padding: 0.45rem 0.65rem; font-size: 0.85rem;">
+                    </div>
+                </div>
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; font-size: 0.78rem; color: var(--text-muted); border-top: 1px solid rgba(148, 163, 184, 0.14); padding-top: 0.75rem;">
+                    <span id="prefetch-storage-label">Prefetch storage: 0.00 / 50 GB (0 jobs)</span>
+                    <span id="prefetch-last-run-label"></span>
+                </div>
+            </div>
+
             <div class="glass-panel">
                 <div class="panel-title" style="justify-content: space-between; flex-wrap: wrap; gap: 0.75rem;">
                     <div style="display: flex; align-items: center; gap: 0.6rem;">
@@ -3498,6 +3543,7 @@ Orac Server Port: 8000 (default)</div>
             } else if (tabId === 'tab-indexes') {
                 fetchIndexesList();
             } else if (tabId === 'tab-downloads') {
+                fetchPrefetchConfig(true);
                 fetchDownloadsQueue();
             } else if (tabId === 'tab-services') {
                 fetchPlatforms();
@@ -8217,6 +8263,122 @@ Orac Server Port: 8000 (default)</div>
             return `${s}s`;
         }
 
+        function renderPrefetchStatus(data, updateInputs = false) {
+            if (!data || !data.config) return;
+            const cfg = data.config;
+            if (updateInputs) {
+                const enEl = document.getElementById('prefetch-enabled');
+                const delEl = document.getElementById('prefetch-auto-delete');
+                const qualEl = document.getElementById('prefetch-min-quality');
+                const gbEl = document.getElementById('prefetch-max-gb');
+                if (enEl) enEl.checked = Boolean(cfg.enabled);
+                if (delEl) delEl.checked = cfg.auto_delete_watched !== false;
+                if (qualEl) qualEl.value = cfg.min_quality || '1080p';
+                if (gbEl) gbEl.value = cfg.max_gb != null ? cfg.max_gb : 50;
+            }
+            const pill = document.getElementById('prefetch-status-pill');
+            if (pill) {
+                if (data.running) {
+                    pill.className = 'badge platform';
+                    pill.textContent = 'Sweeping...';
+                } else if (cfg.enabled) {
+                    pill.className = 'badge active';
+                    pill.textContent = 'Enabled';
+                } else {
+                    pill.className = 'badge neutral';
+                    pill.textContent = 'Disabled';
+                }
+            }
+            const storageEl = document.getElementById('prefetch-storage-label');
+            if (storageEl) {
+                const usedGb = Number(data.used_gb || 0).toFixed(2);
+                const capGb = Number(data.cap_gb != null ? data.cap_gb : (cfg.max_gb || 50)).toFixed(0);
+                const cnt = Number(data.prefetched_count || 0);
+                storageEl.textContent = `Prefetch storage: ${usedGb} / ${capGb} GB (${cnt} ${cnt === 1 ? 'episode' : 'episodes'})`;
+            }
+            const lastEl = document.getElementById('prefetch-last-run-label');
+            if (lastEl) {
+                if (data.last_error) {
+                    lastEl.style.color = '#fb7185';
+                    lastEl.textContent = `Last sweep error: ${data.last_error}`;
+                } else if (data.last_run_at) {
+                    lastEl.style.color = 'var(--text-muted)';
+                    const res = data.last_result || {};
+                    const when = new Date(data.last_run_at * 1000).toLocaleTimeString();
+                    lastEl.textContent = `Last sweep (${when}): checked ${res.checked || 0}, queued ${res.queued || 0}${res.stopped_reason ? ' · ' + res.stopped_reason : ''}`;
+                } else {
+                    lastEl.textContent = '';
+                }
+            }
+        }
+
+        async function fetchPrefetchConfig(updateInputs = true) {
+            try {
+                const res = await fetch('/api/prefetch/config');
+                const data = await res.json();
+                if (data.success) {
+                    renderPrefetchStatus(data, updateInputs);
+                }
+            } catch (e) {
+                console.error('Failed to fetch prefetch config', e);
+            }
+        }
+
+        async function savePrefetchConfig() {
+            const payload = {
+                enabled: Boolean(document.getElementById('prefetch-enabled')?.checked),
+                auto_delete_watched: Boolean(document.getElementById('prefetch-auto-delete')?.checked),
+                min_quality: document.getElementById('prefetch-min-quality')?.value || '1080p',
+                max_gb: Number(document.getElementById('prefetch-max-gb')?.value ?? 50),
+            };
+            try {
+                const res = await fetch('/api/prefetch/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await res.json();
+                if (data.success) {
+                    renderPrefetchStatus(data, true);
+                    fetchDownloadsQueue();
+                }
+            } catch (e) {
+                console.error('Failed to save prefetch config', e);
+            }
+        }
+
+        async function runPrefetchNow() {
+            try {
+                const res = await fetch('/api/prefetch/run', { method: 'POST' });
+                const data = await res.json();
+                fetchPrefetchConfig(false);
+                fetchDownloadsQueue();
+                if (data && data.message) {
+                    console.info(data.message);
+                }
+            } catch (e) {
+                console.error('Failed to run prefetch sweep', e);
+            }
+        }
+
+        async function clearAllPrefetched() {
+            if (!confirm('Delete all auto-prefetched episode files and queue entries? Manual downloads will NOT be deleted.')) {
+                return;
+            }
+            try {
+                const res = await fetch('/api/prefetch/clear', { method: 'POST' });
+                const data = await res.json();
+                if (data.status) {
+                    renderPrefetchStatus(data.status, false);
+                } else {
+                    fetchPrefetchConfig(false);
+                }
+                fetchDownloadsQueue();
+            } catch (e) {
+                console.error('Failed to clear prefetched episodes', e);
+            }
+        }
+
         async function fetchDownloadsQueue() {
             try {
                 const res = await fetch('/api/downloads');
@@ -8240,6 +8402,10 @@ Orac Server Port: 8000 (default)</div>
                 }
 
                 renderDownloadsQueue(downloads);
+
+                if (currentTab === 'tab-downloads') {
+                    fetchPrefetchConfig(false);
+                }
 
                 if (activeCount > 0 || currentTab === 'tab-downloads') {
                     scheduleDownloadsPoll();
@@ -8316,6 +8482,7 @@ Orac Server Port: 8000 (default)</div>
                                 <div style="font-weight: 700; font-size: 0.95rem; color: var(--text-main); display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;">
                                     <span>${escapeHtml(d.title || 'Unknown')}${escapeHtml(yearTag)}</span>
                                     ${epTag}
+                                    ${d.auto_prefetch ? '<span class="badge platform" style="font-size: 0.65rem; padding: 0.1rem 0.4rem;">Auto-Prefetch</span>' : ''}
                                     ${d.quality ? `<span class="badge active" style="font-size: 0.65rem; padding: 0.1rem 0.4rem;">${escapeHtml(d.quality)}</span>` : ''}
                                     <span class="badge neutral" style="font-size: 0.65rem; padding: 0.1rem 0.4rem;">${escapeHtml(d.provider || '')}</span>
                                     <span class="badge neutral" style="font-size: 0.65rem; padding: 0.1rem 0.4rem;">${modeLabel}</span>
