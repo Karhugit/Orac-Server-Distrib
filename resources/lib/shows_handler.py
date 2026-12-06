@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from resources.lib.db_utils import db_connect
 import json
@@ -132,7 +133,112 @@ def _recover_anime_tmdb_id(dead_tmdb_id, tmdb_handler):
     return None
 
 
-def handle_show_request(show_tmdb_id, user, tvshows_static_db_path, tvshows_dynamic_db_path, tmdb_handler):
+def _get_local_episode_keys_for_show(show_tmdb_id, config_db_path):
+    """Returns set of (season, episode) ints present on disk for a show."""
+    keys = set()
+    if not config_db_path or show_tmdb_id is None:
+        return keys
+    try:
+        tid = int(show_tmdb_id)
+    except (ValueError, TypeError):
+        return keys
+
+    try:
+        with db_connect(config_db_path) as conn:
+            try:
+                lib_rows = conn.execute(
+                    """
+                    SELECT season, episode, path FROM local_media_library
+                    WHERE media_type IN ('show', 'episode') AND tmdb_id = ?
+                      AND season IS NOT NULL AND episode IS NOT NULL
+                    """,
+                    (tid,),
+                ).fetchall()
+                for s_num, e_num, path_val in lib_rows:
+                    if path_val and os.path.isfile(path_val):
+                        try:
+                            keys.add((int(s_num), int(e_num)))
+                        except (ValueError, TypeError):
+                            pass
+            except Exception:
+                pass
+
+            try:
+                dl_rows = conn.execute(
+                    """
+                    SELECT season, episode, dest_path FROM downloads
+                    WHERE media_type = 'episode' AND status = 'completed' AND tmdb_id = ?
+                      AND season IS NOT NULL AND episode IS NOT NULL
+                    """,
+                    (tid,),
+                ).fetchall()
+                for s_num, e_num, path_val in dl_rows:
+                    if path_val and os.path.isfile(path_val):
+                        try:
+                            keys.add((int(s_num), int(e_num)))
+                        except (ValueError, TypeError):
+                            pass
+            except Exception:
+                pass
+    except Exception as exc:
+        log(f"[ShowHandler] Local episode lookup error for TMDB {show_tmdb_id}: {exc}", level=LOGDEBUG)
+    return keys
+
+
+def _apply_local_download_metadata(show_result, show_tmdb_id, config_db_path, local_only=False):
+    """Tags episodes with has_local_download and optionally filters seasons/episodes to local files only."""
+    if not isinstance(show_result, dict):
+        return
+    local_keys = _get_local_episode_keys_for_show(show_tmdb_id, config_db_path)
+    filtered_seasons = []
+
+    for s_obj in show_result.get("seasons") or []:
+        if not isinstance(s_obj, dict):
+            continue
+        raw_eps = s_obj.get("episodes") or []
+        kept_eps = []
+        for ep in raw_eps:
+            if not isinstance(ep, dict):
+                continue
+            raw_s = ep.get("season") if ep.get("season") is not None else s_obj.get("season", 1)
+            raw_e = ep.get("episode_number") if ep.get("episode_number") is not None else ep.get("episode")
+            try:
+                ep_key = (int(raw_s), int(raw_e))
+            except (ValueError, TypeError):
+                ep_key = None
+            has_dl = bool(ep_key and ep_key in local_keys)
+            ep["has_local_download"] = has_dl
+            if not local_only or has_dl:
+                kept_eps.append(ep)
+
+        if local_only:
+            if not kept_eps:
+                continue
+            s_obj["episodes"] = kept_eps
+            s_obj["episode_count"] = len(kept_eps)
+            s_obj["watched_episodes"] = sum(
+                1
+                for ep in kept_eps
+                if ep.get("watched")
+                or ep.get("watched_status") == 2
+                or float(ep.get("percent_watched") or 0) >= 90
+            )
+        filtered_seasons.append(s_obj)
+
+    if local_only:
+        show_result["seasons"] = filtered_seasons
+        show_result["total_seasons"] = len(filtered_seasons)
+
+
+def handle_show_request(
+    show_tmdb_id,
+    user,
+    tvshows_static_db_path,
+    tvshows_dynamic_db_path,
+    tmdb_handler,
+    config_db_path=None,
+    local_only=False,
+):
     """
     Returns enriched show data (including seasons and episodes)
     for a given show TMDb ID and user.
@@ -159,7 +265,15 @@ def handle_show_request(show_tmdb_id, user, tvshows_static_db_path, tvshows_dyna
                     canonical_id = _recover_anime_tmdb_id(show_tmdb_id, tmdb_handler)
                     if canonical_id and canonical_id != show_tmdb_id:
                         log(f"[ShowHandler] Retrying handle_show_request with recovered TMDb ID {canonical_id}", LOGINFO)
-                        return handle_show_request(canonical_id, user, tvshows_static_db_path, tvshows_dynamic_db_path, tmdb_handler)
+                        return handle_show_request(
+                            canonical_id,
+                            user,
+                            tvshows_static_db_path,
+                            tvshows_dynamic_db_path,
+                            tmdb_handler,
+                            config_db_path=config_db_path,
+                            local_only=local_only,
+                        )
                     return 404, "Show not found in local database or TMDb", "text/plain"
                 
                 formatted_show = _format_tmdb_show_details(show_details, tmdb_handler)
@@ -170,6 +284,7 @@ def handle_show_request(show_tmdb_id, user, tvshows_static_db_path, tvshows_dyna
                         get_tvmaze_client().enrich_show_episodes_in_memory(formatted_show, db_path=None)
                 except Exception as exc:
                     log(f"[ShowsHandler] TVMaze live fallback enrichment error: {exc}", level=LOGDEBUG)
+                _apply_local_download_metadata(formatted_show, show_tmdb_id, config_db_path, local_only=local_only)
                 return 200, json.dumps(formatted_show), "application/json"
             
             show_result = dict(show_data)
@@ -259,6 +374,7 @@ def handle_show_request(show_tmdb_id, user, tvshows_static_db_path, tvshows_dyna
 
             static_conn.execute("DETACH DATABASE dynamic_db")
 
+            _apply_local_download_metadata(show_result, show_tmdb_id, config_db_path, local_only=local_only)
             log(f"[Orac] handle_show_request took {time() - starttime:.2f} seconds for TMDb ID {show_tmdb_id}", level=LOGDEBUG)
             
             return 200, json.dumps(show_result), "application/json"

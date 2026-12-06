@@ -286,7 +286,7 @@ def scan_local_media_folders(
                                 SELECT path, folder_slot, file_size, parsed_title, parsed_year,
                                        video_codec, audio_codec, resolution, width, height
                                 FROM local_media_library
-                                WHERE media_type = 'show' AND season = ? AND episode = ?
+                                WHERE media_type IN ('show', 'episode') AND season = ? AND episode = ?
                             """, (season_int, episode_int))
                             for r_path, r_slot, r_size, r_title, r_year, r_vcodec, r_acodec, r_res, r_w, r_h in cursor.fetchall():
                                 if not os.path.isfile(r_path):

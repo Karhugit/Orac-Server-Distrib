@@ -702,9 +702,18 @@ def app_factory(
         query = parse_qs_fastapi(request)
         show_tmdb_id = query.get("tmdb_id", [None])[0]
         user = query.get("user", [None])[0] or await get_t_user(app) or ""
+        local_only = query.get("local_only", ["false"])[0].lower() == "true"
         if not show_tmdb_id:
             return PlainTextResponse("Missing show tmdb_id", status_code=400)
-        status, body, content_type = handle_show_request(show_tmdb_id, user, app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.tmdb_handler)
+        status, body, content_type = handle_show_request(
+            show_tmdb_id,
+            user,
+            app.state.tvshows_static_db_path,
+            app.state.tvshows_dynamic_db_path,
+            app.state.tmdb_handler,
+            config_db_path=app.state.config_db_path,
+            local_only=local_only,
+        )
         return send_safe(status, body, content_type)
 
     @app.get("/list")
@@ -4379,14 +4388,27 @@ def app_factory(
     @app.put("/mark_undesirable")
     async def mark_und(request: Request):
         params = flat_qs(request)
-        stream_name = params.get('stream_name')
-        if not stream_name:
-            return JSONResponse(status_code=400, content={"status": "error", "message": "Missing 'stream_name'"})
-        extracted = stream_name.split('-')[-1].strip().lower() if '-' in stream_name else stream_name.strip().lower()
+        stream_name = params.get('stream_name') or ''
+        keyword = (params.get('keyword') or '').strip().lower()
+        if not keyword and not stream_name:
+            return JSONResponse(status_code=400, content={"status": "error", "message": "Missing 'stream_name' or 'keyword'"})
+        if keyword:
+            extracted = keyword
+        else:
+            import re as _re
+            base = _re.sub(r'\.(mkv|mp4|avi|m4v|mov|ts|webm)$', '', stream_name.strip(), flags=_re.IGNORECASE)
+            part = base.rsplit('-', 1)[-1] if '-' in base else base
+            extracted = part.strip().strip('()[]{}').strip().lower()
+        if not extracted:
+            return JSONResponse(status_code=400, content={"status": "error", "message": "Could not extract undesirable keyword"})
         from resources.scrapers.modules.undesirables import Undesirables
         undesirables_db = Undesirables()
+        try:
+            undesirables_db.check_database()
+        except Exception:
+            pass
         undesirables_db.set_many([(extracted, True, True)])
-        return JSONResponse(status_code=200, content={"status": "success", "message": f"Added '{extracted}'"})
+        return JSONResponse(status_code=200, content={"status": "success", "keyword": extracted, "message": f"Added '{extracted}' to undesirables"})
 
     @app.put("/add_ext_index")
     async def add_ext(request: Request):

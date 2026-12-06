@@ -100,6 +100,7 @@ class DownloadManager:
         self._active_workers: Dict[str, threading.Thread] = {}
         self._job_signals: Dict[str, Dict[str, threading.Event]] = {}
         self._live_stats: Dict[str, Dict[str, Any]] = {}
+        self._last_pending_delete_check = 0.0
 
         self._init_db()
         self._recover_interrupted_jobs()
@@ -428,16 +429,30 @@ class DownloadManager:
             return {"success": True}
         if job["status"] in ("downloading", "resolving", "cloud_pending"):
             self.cancel_download(job_id)
-        if delete_file and job.get("dest_path") and os.path.exists(job["dest_path"]):
+        dest_path = job.get("dest_path")
+        if delete_file and dest_path and os.path.exists(dest_path):
             try:
-                os.remove(job["dest_path"])
+                os.remove(dest_path)
             except OSError as e:
-                log(f"[DownloadManager] Could not delete file {job['dest_path']}: {e}", level=LOGWARNING)
+                log(
+                    f"[DownloadManager] File {dest_path} in use ({e}); deferring deletion via status='pending_delete'.",
+                    level=LOGWARNING,
+                )
+                with db_connect(self.config_db_path) as conn:
+                    conn.execute(
+                        "UPDATE downloads SET status = 'pending_delete', hidden_from_queue = 1, updated_at = ? WHERE id = ?",
+                        (time.time(), job_id),
+                    )
+                    conn.commit()
+                self._live_stats.pop(job_id, None)
+                return {"success": True, "deferred": True}
+        if delete_file:
+            self._remove_from_local_library(dest_path)
         with db_connect(self.config_db_path) as conn:
             conn.execute("DELETE FROM downloads WHERE id = ?", (job_id,))
             conn.commit()
         self._live_stats.pop(job_id, None)
-        return {"success": True}
+        return {"success": True, "deferred": False}
 
     def clear_completed(self) -> int:
         with db_connect(self.config_db_path) as conn:
@@ -644,19 +659,42 @@ class DownloadManager:
         try:
             norm_path = os.path.normpath(dest_path)
             with db_connect(self.config_db_path) as conn:
-                conn.execute(
+                cur = conn.execute(
                     "DELETE FROM local_media_library WHERE path = ? OR path = ?",
                     (dest_path, norm_path),
                 )
+                removed = cur.rowcount
                 conn.commit()
+            if removed > 0 and self.local_library_watcher and hasattr(self.local_library_watcher, "trigger_scan"):
+                self.local_library_watcher.trigger_scan()
         except Exception as e:
             log(f"[DownloadManager] Could not remove {dest_path} from local_media_library: {e}", level=LOGDEBUG)
 
-    def _delete_prefetch_rows(self, rows: List[tuple]) -> int:
+    def process_pending_deletes(self) -> int:
+        """Retries deletion of any downloads marked pending_delete due to locked files (e.g. active streams)."""
+        with db_connect(self.config_db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, dest_path FROM downloads WHERE status = 'pending_delete'"
+            ).fetchall()
         deleted = 0
         for job_id, dest_path in rows:
-            res = self.delete_download(job_id, delete_file=True)
+            if dest_path and os.path.exists(dest_path):
+                try:
+                    os.remove(dest_path)
+                except OSError:
+                    continue
             self._remove_from_local_library(dest_path)
+            with db_connect(self.config_db_path) as conn:
+                conn.execute("DELETE FROM downloads WHERE id = ?", (job_id,))
+                conn.commit()
+            deleted += 1
+            log(f"[DownloadManager] Completed deferred deletion of {dest_path or job_id}.", level=LOGINFO)
+        return deleted
+
+    def _delete_prefetch_rows(self, rows: List[tuple]) -> int:
+        deleted = 0
+        for job_id, _dest_path in rows:
+            res = self.delete_download(job_id, delete_file=True)
             if res.get("success"):
                 deleted += 1
         return deleted
@@ -732,6 +770,14 @@ class DownloadManager:
                             t.start()
             except Exception as e:
                 log(f"[DownloadManager] Dispatcher error: {e}", level=LOGERROR)
+
+            now_ts = time.time()
+            if now_ts - getattr(self, "_last_pending_delete_check", 0.0) >= 15.0:
+                self._last_pending_delete_check = now_ts
+                try:
+                    self.process_pending_deletes()
+                except Exception as e:
+                    log(f"[DownloadManager] Pending delete cleanup error: {e}", level=LOGDEBUG)
 
             self._wake_event.wait(timeout=2.0)
             self._wake_event.clear()
@@ -973,7 +1019,7 @@ class DownloadManager:
         try:
             media_info = inspect_media_file(dest_path) or {}
             mtime = os.path.getmtime(dest_path)
-            mtype = "movie" if job.get("media_type") == "movie" else "episode"
+            mtype = "movie" if job.get("media_type") == "movie" else "show"
             slot = str(job.get("folder_slot") or "1")
             with db_connect(self.config_db_path) as conn:
                 conn.execute(

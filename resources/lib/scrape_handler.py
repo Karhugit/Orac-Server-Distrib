@@ -464,6 +464,27 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
         except Exception as e:
             log(f"[ScrapeHandler] Error in Easynews scraping: {e}", level=LOGERROR)
 
+    if easynews_results:
+        try:
+            from resources.scrapers.modules import source_utils as _su
+            undesirables = _su.get_undesirables()
+            if undesirables:
+                filtered_en = []
+                for en_item in easynews_results:
+                    raw_name = str(en_item.get('name') or en_item.get('display_name') or '').lower()
+                    norm_name = re.sub(r'[\s_\-]+', '.', raw_name)
+                    if _su.remove_undesirables(raw_name, undesirables) or _su.remove_undesirables(norm_name, undesirables):
+                        continue
+                    filtered_en.append(en_item)
+                if len(filtered_en) != len(easynews_results):
+                    log(
+                        f"[ScrapeHandler] Filtered {len(easynews_results) - len(filtered_en)} undesirable Easynews result(s).",
+                        level=LOGDEBUG,
+                    )
+                easynews_results = filtered_en
+        except Exception as e:
+            log(f"[ScrapeHandler] Easynews undesirables filter error: {e}", level=LOGDEBUG)
+
     # 3. Post-processing (Deduplicate and Sort)
     final_results = _process_results(results, strict_dedupe)
 

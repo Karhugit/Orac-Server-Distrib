@@ -4,6 +4,17 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.5] - 2026-12-06
+
+### Added
+- **Orac Local TV Shows Filtering & Download Tagging (`shows_handler.py`, `http_server.py`)** — Added `local_only=true` filtering and `has_local_download` tagging on `GET /show` so clients browsing **Orac Local → Local TV Shows** display only seasons and episodes with downloaded files.
+
+### Fixed
+- **Deferred Watched Prefetch Deletion (`download_manager.py`, `nextep_prefetcher.py`)** — Marked auto-prefetched files locked in use on Windows (`[WinError 32]`) as `status='pending_delete'` with a 15-second background retry loop so watched episodes are reliably deleted once playback releases the file handle.
+- **Undesirables Keyword Extraction & Easynews Filtering (`http_server.py`, `scrape_handler.py`)** — Hardened `PUT /mark_undesirable` keyword extraction and applied user undesirable keywords to Easynews scrape results in addition to torrent results.
+- **Easynews Strict Title & Year Matching (`easynews_client.py`)** — Enforced normalized title and year validation on Easynews search results (plus a `{show} {year} SxxExx` fallback query) to eliminate unrelated titles sharing a common keyword.
+- **Orac Local TV Shows Auto-Indexing (`download_manager.py`, `local_library_watcher.py`, `local_folders_handler.py`)** — Indexed downloaded TV episodes under `media_type='show'` (with startup migration of legacy `episode` rows) so downloaded episodes appear cleanly under **Orac Local → Local TV Shows**.
+
 ## [1.6.4] - 2026-12-05
 
 ### Added

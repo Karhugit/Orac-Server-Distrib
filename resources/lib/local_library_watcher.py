@@ -40,6 +40,7 @@ def init_local_media_library_table(config_db_path: str):
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_local_media_type ON local_media_library(media_type);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_local_media_tmdb ON local_media_library(tmdb_id);")
+        cursor.execute("UPDATE local_media_library SET media_type = 'show' WHERE media_type = 'episode'")
         conn.commit()
 
 
@@ -648,7 +649,7 @@ class LocalLibraryWatcher:
                 cursor.execute("""
                     SELECT DISTINCT tmdb_id, trakt_id
                     FROM local_media_library
-                    WHERE media_type = 'show' AND tmdb_id IS NOT NULL
+                    WHERE media_type IN ('show', 'episode') AND tmdb_id IS NOT NULL
                 """)
                 local_shows = cursor.fetchall()
 

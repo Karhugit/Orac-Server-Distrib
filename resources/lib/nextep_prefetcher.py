@@ -404,6 +404,11 @@ class NextEpisodePrefetcher:
             if not scraper_manager:
                 raise RuntimeError("ScraperManager is unavailable")
 
+            try:
+                dm.process_pending_deletes()
+            except Exception as _pde:
+                log(f"[Prefetch] Pending delete cleanup error: {_pde}", level=LOGDEBUG)
+
             has_tv_dest = any(d.get("tv_shows_directory") for d in dm.get_destinations())
             if not has_tv_dest:
                 raise RuntimeError("No TV Shows Local Folder destination is configured in Services")
