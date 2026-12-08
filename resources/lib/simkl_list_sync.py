@@ -157,8 +157,37 @@ def fetch_simkl_plantowatch(config_db_path):
          return None
 
 
+def cleanup_simkl_lists(lists_db_path):
+    """Removes all Simkl list entries and their cached items from lists.db."""
+    if not lists_db_path:
+        return 0
+    try:
+        with db_connect(lists_db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT list_id FROM lists WHERE LOWER(source) = 'simkl' OR LOWER(user) = 'simkl' OR list_id LIKE 'simkl:%'"
+            )
+            simkl_ids = [row[0] for row in cursor.fetchall()]
+            if simkl_ids:
+                placeholders = ",".join("?" for _ in simkl_ids)
+                cursor.execute(f"DELETE FROM list_items WHERE list_id IN ({placeholders})", simkl_ids)
+                cursor.execute(f"DELETE FROM lists WHERE list_id IN ({placeholders})", simkl_ids)
+                conn.commit()
+                log(f"[Orac] Cleaned up {len(simkl_ids)} stale Simkl list(s) (Simkl not authorised).", level=LOGINFO)
+            return len(simkl_ids)
+    except Exception as e:
+        log(f"[Orac] Error cleaning up Simkl lists: {e}", level=LOGERROR)
+        return 0
+
+
 async def simkl_list_sync_task(config_db_path, lists_db_path, trakt_handler, tmdb_handler, movies_static_db_path, movies_dynamic_db_path, tvshows_static_db_path, tvshows_dynamic_db_path, trakt_queue_path):
     try:
+        from resources.lib.config_handler import is_simkl_authorized
+        if not is_simkl_authorized(config_db_path):
+            log("[Orac] Simkl not authorised — skipping Simkl lists sync.", level=LOGINFO)
+            cleanup_simkl_lists(lists_db_path)
+            return
+
         from resources.lib.simkl_api import ensure_valid_simkl_token, get_effective_simkl_client_id
         client_id = get_effective_simkl_client_id(config_db_path)
 

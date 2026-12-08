@@ -1009,8 +1009,16 @@ class DownloadManager:
             return
         try:
             from resources.lib.cloud_handler import delete_cloud_item
-            delete_cloud_item(svc, cloud_id, cfg, file_type="folder")
-            log(f"[DownloadManager] Removed cloud item {cloud_id} from {provider}.", level=LOGINFO)
+            status, payload = delete_cloud_item(svc, cloud_id, self.config_db_path, file_type="folder")
+            if status == 200 and isinstance(payload, dict) and payload.get("status") == "success":
+                log(f"[DownloadManager] Removed cloud item {cloud_id} from {provider}.", level=LOGINFO)
+            else:
+                msg = payload.get("message") if isinstance(payload, dict) else str(payload)
+                log(
+                    f"[DownloadManager] Failed to remove cloud item {cloud_id} from {provider} "
+                    f"(HTTP {status}): {msg}",
+                    level=LOGWARNING,
+                )
         except Exception as e:
             log(f"[DownloadManager] Could not remove cloud item {cloud_id} from {provider}: {e}", level=LOGWARNING)
 

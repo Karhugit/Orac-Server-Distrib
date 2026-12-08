@@ -2,16 +2,35 @@ import sqlite3
 from resources.lib.db_utils import db_connect
 from resources.lib.log_utils import log, LOGDEBUG, LOGERROR, LOGINFO
 
-def get_all_lists(db_path, ext_indexes_db_path=None, exclude_empty=False):
+def _is_simkl_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    src = (entry.get('source') or '').strip().lower()
+    usr = (entry.get('user') or '').strip().lower()
+    owner = (entry.get('owner') or '').strip().lower()
+    lid = str(entry.get('list_id') or '').strip().lower()
+    return src == 'simkl' or usr == 'simkl' or owner == 'simkl' or lid.startswith('simkl:')
+
+
+def _filter_unauthorized_simkl(lists, config_db_path):
+    if not config_db_path or not lists:
+        return lists
+    from resources.lib.config_handler import is_simkl_authorized
+    if is_simkl_authorized(config_db_path):
+        return lists
+    return [item for item in lists if not _is_simkl_entry(item)]
+
+
+def get_all_lists(db_path, ext_indexes_db_path=None, exclude_empty=False, config_db_path=None):
     list_name = None  # Not used in current implementation
     item_type = 'all'
-    my_lists = get_my_lists(db_path, list_name, item_type, ext_indexes_db_path, exclude_empty=exclude_empty)
-    generic_lists = get_generic_lists(db_path, list_name, item_type, ext_indexes_db_path)
+    my_lists = get_my_lists(db_path, list_name, item_type, ext_indexes_db_path, exclude_empty=exclude_empty, config_db_path=config_db_path)
+    generic_lists = get_generic_lists(db_path, list_name, item_type, ext_indexes_db_path, config_db_path=config_db_path)
     all_lists = my_lists + generic_lists
     log(f"[Orac] Total lists found: {len(all_lists)}", level=LOGDEBUG)
     return all_lists
 
-def get_my_lists(db_path, list_name, item_type, ext_indexes_db_path=None, exclude_empty=False):
+def get_my_lists(db_path, list_name, item_type, ext_indexes_db_path=None, exclude_empty=False, config_db_path=None):
     formatted_lists = []
 
     conn = db_connect(db_path)
@@ -104,6 +123,7 @@ def get_my_lists(db_path, list_name, item_type, ext_indexes_db_path=None, exclud
         except Exception as e:
             log(f"[Orac] Error reading external indexes into my lists: {e}", level=LOGERROR)
 
+    formatted_lists = _filter_unauthorized_simkl(formatted_lists, config_db_path)
     log(f"[Orac] Found {len(formatted_lists)} my lists", level=LOGDEBUG)
     return formatted_lists
 
@@ -141,7 +161,7 @@ def _get_generic_list_media_type(source, slug):
     return None
 
 
-def get_generic_lists(db_path, list_name, item_type, ext_indexes_db_path=None):
+def get_generic_lists(db_path, list_name, item_type, ext_indexes_db_path=None, config_db_path=None):
     formatted_lists = []
     log(f"[Orac] Fetching generic lists of type: {item_type}", level=LOGDEBUG)
     not_ext_index_cond = "(list_id IS NULL OR list_id NOT LIKE 'tmdb:index:%')"
@@ -189,6 +209,7 @@ def get_generic_lists(db_path, list_name, item_type, ext_indexes_db_path=None):
             'add_to_library': row['add_to_library']
         })
 
+    formatted_lists = _filter_unauthorized_simkl(formatted_lists, config_db_path)
     log(f"[Orac] Found {len(formatted_lists)} generic lists", level=LOGDEBUG)
     return formatted_lists
 
@@ -221,7 +242,7 @@ def _lists_has_column(cursor, column_name):
     return any(row[1] == column_name for row in cursor.fetchall())
 
 
-def get_add_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_static_db_path, username=None, tmdb_handler=None):
+def get_add_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_static_db_path, username=None, tmdb_handler=None, config_db_path=None):
     """
     Get lists that a given item can be added to.
     This includes all personal lists that do not already contain the item,
@@ -281,12 +302,12 @@ def get_add_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_
             else:
                 valid_trakt_lists.append(lst)
 
-    formatted_lists = valid_trakt_lists
+    formatted_lists = _filter_unauthorized_simkl(valid_trakt_lists, config_db_path)
 
     log(f"[Orac] Found {len(formatted_lists)} lists to add item (tmdb={tmdb_id_str}, trakt={trakt_id_str}) to.", level=LOGDEBUG)
     return formatted_lists
 
-def get_remove_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_static_db_path, username=None, tmdb_handler=None):
+def get_remove_options(db_path, item_type, tmdb_id, movies_static_db_path, tvshows_static_db_path, username=None, tmdb_handler=None, config_db_path=None):
     """
     Get lists that a given item can be removed from.
     This includes all personal lists that already contain the item.
@@ -323,6 +344,7 @@ def get_remove_options(db_path, item_type, tmdb_id, movies_static_db_path, tvsho
     except Exception as e:
         log(f"[Orac] Error getting remove options: {e}", level=LOGERROR)
         return []
+    formatted_lists = _filter_unauthorized_simkl(formatted_lists, config_db_path)
     log(f"[Orac] Found {len(formatted_lists)} lists to remove item (tmdb={tmdb_id_str}, trakt={trakt_id_str}) from.", level=LOGDEBUG)
     return formatted_lists
 

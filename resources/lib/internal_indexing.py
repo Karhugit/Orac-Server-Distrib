@@ -6,6 +6,8 @@ from resources.lib.database_manager import DatabaseManager
 from datetime import datetime, timedelta
 import re
 
+NEXT_EPISODES_LIST_ID = 'orac|next_episodes'
+
 
 def add_internal_index(params, db_path):
     """Add or update an internal index in the database."""
@@ -128,7 +130,20 @@ def parse_date_offset(value):
     return None
 
 
-def get_internal_index_contents(db_path, index_id, media_type, static_db, dynamic_db, user="", tags_db_path=None):
+def get_internal_index_contents(
+    db_path,
+    index_id,
+    media_type,
+    static_db,
+    dynamic_db,
+    user="",
+    tags_db_path=None,
+    lists_db_path=None,
+    config_db_path=None,
+    include_unaired=False,
+    include_watchlists=False,
+    next_ep_user=None,
+):
     """
     Query local media based on an internal index's filter parameters.
     Standardizes output to match normal list requests.
@@ -194,31 +209,30 @@ def get_internal_index_contents(db_path, index_id, media_type, static_db, dynami
         # Helper to get list items
         with_lists = params.get('with_lists', '')
         list_tmdb_ids = set()
+        use_next_episodes = False
+        target_lists = []
+        next_ep_tmdb_ids = set()
+        next_ep_order = {}
+        next_ep_meta = {}
         if with_lists:
             try:
-                # with_lists format: user|slug,user|slug
-                list_identifiers = with_lists.split(',')
-                # Build tuples of (user, slug)
-                target_lists = []
+                # with_lists format: user|slug,user|slug (plus optional 'orac|next_episodes' for episodes)
+                list_identifiers = [item.strip() for item in str(with_lists).split(',') if item.strip()]
                 for item in list_identifiers:
-                    if '|' in item:
+                    if item.lower() == NEXT_EPISODES_LIST_ID:
+                        use_next_episodes = True
+                    elif '|' in item:
                         target_lists.append(tuple(item.split('|', 1)))
-                
+
                 if target_lists:
                     with DatabaseManager().connection('lists') as conn:
                         cursor = conn.cursor()
-                        # Get list_ids first
-                        placeholders = ','.join(['(?,?)' for _ in target_lists])
-                        # Flatten list of tuples for SQL args
                         sql_args = [elem for t in target_lists for elem in t]
-                        
-                        # SQLite doesn't strictly support (col1, col2) IN ((val1, val2)...) in all versions properly or efficiently in this context sometimes,
-                        # but constructing ORs is safer: (user=? AND slug=?) OR ...
                         or_conditions = ' OR '.join(['(user=? AND slug=?)' for _ in target_lists])
-                        
+
                         cursor.execute(f"SELECT list_id FROM lists WHERE {or_conditions}", sql_args)
                         list_ids = [row[0] for row in cursor.fetchall()]
-                        
+
                         if list_ids:
                             placeholders = ','.join(['?' for _ in list_ids])
                             cursor.execute(f"SELECT tmdb_id FROM list_items WHERE list_id IN ({placeholders}) AND tmdb_id IS NOT NULL", list_ids)
@@ -231,8 +245,33 @@ def get_internal_index_contents(db_path, index_id, media_type, static_db, dynami
                                             list_tmdb_ids.add(int(val_str))
                                         except ValueError:
                                             pass
-                            
-                log(f"[InternalIndexing] Filtering by lists: {with_lists} -> Found {len(list_tmdb_ids)} items", level=LOGINFO)
+
+                if use_next_episodes and media_type == 'episode':
+                    from resources.lib.episodes_handler import get_next_episodes
+                    next_eps = get_next_episodes(
+                        dynamic_db,
+                        static_db,
+                        user=next_ep_user,
+                        include_unaired=include_unaired,
+                        include_watchlists=include_watchlists,
+                        lists_db_path=lists_db_path,
+                        config_db_path=config_db_path,
+                    ) or []
+                    for idx_pos, ep in enumerate(next_eps):
+                        ep_tmdb_id = ep.get('tmdb_id')
+                        try:
+                            ep_tmdb_int = int(ep_tmdb_id)
+                        except (ValueError, TypeError):
+                            continue
+                        next_ep_tmdb_ids.add(ep_tmdb_int)
+                        if ep_tmdb_int not in next_ep_order:
+                            next_ep_order[ep_tmdb_int] = idx_pos
+                        next_ep_meta[ep_tmdb_int] = {
+                            'has_local_download': bool(ep.get('has_local_download', False)),
+                            'last_watched_at': ep.get('last_watched_at'),
+                        }
+
+                log(f"[InternalIndexing] Filtering by lists: {with_lists} -> Found {len(list_tmdb_ids)} list items, {len(next_ep_tmdb_ids)} next episodes", level=LOGINFO)
             except Exception as e:
                 log(f"[InternalIndexing] Error processing list filter: {e}", level=LOGERROR)
 
@@ -497,13 +536,23 @@ def get_internal_index_contents(db_path, index_id, media_type, static_db, dynami
                     params_list.extend(without_genre_names)
 
                 if with_lists:
-                    if list_tmdb_ids:
-                        placeholders = ','.join(['?' for _ in list_tmdb_ids])
-                        # Episode query uses e.tmdb_id for episodes, but list items usually store show/movie TMDB IDs.
-                        # If list contains SHOWS, we filter by s.show_tmdb_id.
-                        conditions.append(f"s.show_tmdb_id IN ({placeholders})")
-                        params_list.extend(list(list_tmdb_ids))
-                    else:
+                    if use_next_episodes:
+                        if next_ep_tmdb_ids:
+                            placeholders = ','.join(['?' for _ in next_ep_tmdb_ids])
+                            conditions.append(f"e.tmdb_id IN ({placeholders})")
+                            params_list.extend(sorted(next_ep_tmdb_ids))
+                        else:
+                            conditions.append("0=1")
+                    if target_lists:
+                        if list_tmdb_ids:
+                            placeholders = ','.join(['?' for _ in list_tmdb_ids])
+                            # Episode query uses e.tmdb_id for episodes, but list items usually store show/movie TMDB IDs.
+                            # If list contains SHOWS, we filter by s.show_tmdb_id.
+                            conditions.append(f"s.show_tmdb_id IN ({placeholders})")
+                            params_list.extend(list(list_tmdb_ids))
+                        else:
+                            conditions.append("0=1")
+                    if not use_next_episodes and not target_lists:
                         conditions.append("0=1")
 
                 if with_tags:
@@ -665,10 +714,16 @@ def get_internal_index_contents(db_path, index_id, media_type, static_db, dynami
                     item["episode_clearlogo_path"] = format_image_url(item.get("episode_clearlogo_path"), "w500")
                     item["episode_landscape_path"] = format_image_url(item.get("episode_landscape_path"), "w1280")
                     item["episode_thumbnail_path"] = format_image_url(item.get("episode_thumbnail_path"), "w780")
+                    if use_next_episodes and item_id in next_ep_meta:
+                        item["has_local_download"] = next_ep_meta[item_id]["has_local_download"]
+                        if next_ep_meta[item_id]["last_watched_at"] is not None:
+                            item["last_watched_at"] = next_ep_meta[item_id]["last_watched_at"]
                     final_results.append(item)
             
             if media_type == 'episode':
-                if sort_by == 'random':
+                if not sort_by and use_next_episodes:
+                    final_results.sort(key=lambda x: next_ep_order.get(x.get('tmdb_id'), 999999))
+                elif sort_by == 'random':
                     import random
                     random.shuffle(final_results)
                 elif sort_by == 'air_date.asc':

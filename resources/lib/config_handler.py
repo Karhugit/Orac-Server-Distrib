@@ -121,6 +121,14 @@ def get_tmdb_session_id(config_db_path):
     return get_config_value('tmdb_session_id', config_db_path)
 
 
+def is_simkl_authorized(config_db_path):
+    """Returns True only when a non-empty Simkl access token is configured."""
+    if not config_db_path:
+        return False
+    token = get_config_value("simkl.token", config_db_path) or get_config_value("simkl_token", config_db_path)
+    return bool(token and str(token).strip() not in ("", "0", "empty_setting"))
+
+
 def get_authorized_watched_providers(config_db_path):
     """
     Returns a list of authorized provider names that support watched items tracking.

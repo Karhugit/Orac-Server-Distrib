@@ -4,6 +4,16 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.6] - 2026-12-08
+
+### Added
+- **Episodes Internal Index — Next Episodes List (`internal_indexing.py`, `http_server.py`)** — Added `orac|next_episodes` support in `with_lists` for episode internal indexes (supporting intersection with genres, tags, or show lists, preserving `has_local_download`, `last_watched_at`, and Next Episodes order, and forwarding `include_unaired` / `include_watchlists`).
+- **Prefetch Keep Copy in Debrid Cloud Toggle (`nextep_prefetcher.py`, `index.html`)** — Added a **Keep copy in Debrid cloud** (`keep_in_cloud`) checkbox to **Downloads → Next Episodes Auto-Prefetch** (persisted in `config.db`) so auto-prefetched episodes can optionally be removed from Debrid cloud storage once local downloads finish.
+
+### Fixed
+- **Debrid Cloud Cleanup After Download (`cloud_handler.py`, `download_manager.py`)** — Added `pm_delete()` and the unified `delete_cloud_item()` dispatcher in `cloud_handler.py` (TorBox, Real-Debrid, AllDebrid, Offcloud, Premiumize) and updated `DownloadManager._try_remove_from_cloud()` to pass `config_db_path` and verify deletion status.
+- **Hide & Skip Unauthorised Simkl Lists (`config_handler.py`, `simkl_list_sync.py`, `lists_handler.py`, `http_server.py`, `index.html`)** — Added `is_simkl_authorized()`, skipped Simkl sync and purged stale Simkl rows when Simkl is not authorised (and on revoke), filtered Simkl lists out of list endpoints at query time, and hid the Web UI Simkl filter chip when no Simkl lists are present.
+
 ## [1.6.5] - 2026-12-06
 
 ### Added

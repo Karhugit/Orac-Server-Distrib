@@ -652,3 +652,55 @@ def en_account_info(config_db_path):
     except Exception as exc:
         log(f"[Cloud:EN] Error fetching account info: {exc}", level=LOGERROR)
         return 500, {"status": "error", "message": str(exc)}
+
+
+def pm_delete(item_id, item_type, config_db_path):
+    """Deletes a folder, item, or transfer from Premiumize.me cloud storage."""
+    tok = _get_token("pm.token", config_db_path)
+    if not tok:
+        return 401, {"status": "error", "message": "Premiumize not authorised"}
+
+    headers = {"Authorization": f"Bearer {tok}", "User-Agent": USER_AGENT}
+    if item_type == "folder":
+        endpoints = ("folder/delete", "item/delete", "transfer/delete")
+    elif item_type == "transfer":
+        endpoints = ("transfer/delete",)
+    else:
+        endpoints = ("item/delete", "folder/delete", "transfer/delete")
+
+    last_status, last_msg = 500, "Premiumize delete failed"
+    for endpoint in endpoints:
+        try:
+            resp = requests.post(
+                f"https://www.premiumize.me/api/{endpoint}",
+                data={"id": item_id},
+                headers=headers,
+                timeout=TIMEOUT,
+            )
+            data = resp.json() if resp.content else {}
+            if resp.status_code == 200 and data.get("status") == "success":
+                return 200, {"status": "success"}
+            last_status = resp.status_code
+            last_msg = data.get("message") or resp.text
+        except Exception as exc:
+            last_status = 500
+            last_msg = str(exc)
+            log(f"[Cloud:PM] Error calling {endpoint} for {item_id}: {exc}", level=LOGERROR)
+
+    return last_status, {"status": "error", "message": last_msg}
+
+
+def delete_cloud_item(service, item_id, config_db_path, file_type="folder"):
+    """Unified cloud item deletion dispatcher used by DownloadManager."""
+    svc = (service or "").strip().lower()
+    if svc in ("tb", "torbox"):
+        return tb_delete(item_id, "torrent", config_db_path)
+    if svc in ("rd", "realdebrid", "real-debrid"):
+        return rd_delete(item_id, "torrent", config_db_path)
+    if svc in ("ad", "alldebrid"):
+        return ad_delete(item_id, config_db_path)
+    if svc in ("oc", "offcloud"):
+        return oc_delete(item_id, config_db_path)
+    if svc in ("pm", "premiumize", "premiumize.me"):
+        return pm_delete(item_id, file_type, config_db_path)
+    return 404, {"status": "error", "message": f"Delete not supported for {service}"}

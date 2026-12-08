@@ -749,17 +749,17 @@ def app_factory(
         result = []
         if list_name == 'my_lists':
             if item_type.lower() == 'all':
-                result = get_all_lists(app.state.lists_db_path, app.state.ext_indexes_db_path, exclude_empty=exclude_empty)
+                result = get_all_lists(app.state.lists_db_path, app.state.ext_indexes_db_path, exclude_empty=exclude_empty, config_db_path=app.state.config_db_path)
             else:
-                result = get_my_lists(app.state.lists_db_path, list_name, item_type, app.state.ext_indexes_db_path, exclude_empty=exclude_empty)
+                result = get_my_lists(app.state.lists_db_path, list_name, item_type, app.state.ext_indexes_db_path, exclude_empty=exclude_empty, config_db_path=app.state.config_db_path)
         elif list_name == 'add_list_options':
             trakt_user = await get_t_user(app)
-            result = get_add_options(app.state.lists_db_path, item_type, tmdb_id, app.state.movies_static_db_path, app.state.tvshows_static_db_path, trakt_user, app.state.tmdb_handler)
+            result = get_add_options(app.state.lists_db_path, item_type, tmdb_id, app.state.movies_static_db_path, app.state.tvshows_static_db_path, trakt_user, app.state.tmdb_handler, config_db_path=app.state.config_db_path)
         elif list_name == 'remove_list_options':
             trakt_user = await get_t_user(app)
-            result = get_remove_options(app.state.lists_db_path, item_type, tmdb_id, app.state.movies_static_db_path, app.state.tvshows_static_db_path, trakt_user, app.state.tmdb_handler)
+            result = get_remove_options(app.state.lists_db_path, item_type, tmdb_id, app.state.movies_static_db_path, app.state.tvshows_static_db_path, trakt_user, app.state.tmdb_handler, config_db_path=app.state.config_db_path)
         elif list_name == 'generic_lists':
-            result = get_generic_lists(app.state.lists_db_path, list_name, item_type, app.state.ext_indexes_db_path)
+            result = get_generic_lists(app.state.lists_db_path, list_name, item_type, app.state.ext_indexes_db_path, config_db_path=app.state.config_db_path)
         
         if result is not None:
             return JSONResponse(status_code=200, content=result)
@@ -919,9 +919,23 @@ def app_factory(
             elif media_type in ('tvshow', 'episode'):
                 static_db = app.state.tvshows_static_db_path
                 dynamic_db = app.state.tvshows_dynamic_db_path
-            user = query.get("user", [None])[0] or await get_t_user(app) or ""
+            explicit_user = query.get("user", [None])[0]
+            user = explicit_user or await get_t_user(app) or ""
+            include_unaired = query.get("include_unaired", ["false"])[0].lower() in ("true", "1", "yes")
+            include_watchlists = query.get("include_watchlists", ["false"])[0].lower() in ("true", "1", "yes")
             results = get_internal_index_contents(
-                app.state.ext_indexes_db_path, index_id, media_type, static_db, dynamic_db, user=user, tags_db_path=app.state.tags_db_path
+                app.state.ext_indexes_db_path,
+                index_id,
+                media_type,
+                static_db,
+                dynamic_db,
+                user=user,
+                tags_db_path=app.state.tags_db_path,
+                lists_db_path=app.state.lists_db_path,
+                config_db_path=app.state.config_db_path,
+                include_unaired=include_unaired,
+                include_watchlists=include_watchlists,
+                next_ep_user=explicit_user,
             )
             return JSONResponse(status_code=200, content={"success": True, "results": results})
         except Exception as e:
@@ -2013,6 +2027,11 @@ def app_factory(
             }, app.state.config_db_path)
 
             if success:
+                try:
+                    from resources.lib.simkl_list_sync import cleanup_simkl_lists
+                    cleanup_simkl_lists(app.state.lists_db_path)
+                except Exception as e_clean:
+                    log(f"[Simkl] Error cleaning up Simkl lists on revoke: {e_clean}", level=LOGWARNING)
                 log(f"[Simkl] Successfully revoked Simkl authorisation", level=LOGINFO)
                 return JSONResponse(status_code=200, content={"success": True})
             else:
@@ -2951,11 +2970,17 @@ def app_factory(
     @app.get("/api/web/library_lists")
     async def web_library_lists_api():
         try:
+            from resources.lib.config_handler import is_simkl_authorized
+            simkl_ok = is_simkl_authorized(app.state.config_db_path)
             with db_connect(app.state.lists_db_path) as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT list_id, name, source FROM lists WHERE add_to_library = 1 OR add_to_library = 'true' OR add_to_library = 'True' ORDER BY source ASC, name ASC")
                 rows = cursor.fetchall()
-                lists = [{"list_id": row[0], "name": row[1], "source": row[2]} for row in rows]
+                lists = [
+                    {"list_id": row[0], "name": row[1], "source": row[2]}
+                    for row in rows
+                    if simkl_ok or not ((row[2] or "").lower() == "simkl" or str(row[0] or "").lower().startswith("simkl:"))
+                ]
                 return JSONResponse(status_code=200, content={"success": True, "lists": lists})
         except Exception as e:
             log(f"Error fetching library lists: {e}", level=LOGERROR)
@@ -2964,7 +2989,7 @@ def app_factory(
     @app.get("/api/web/my_lists")
     async def web_my_lists_api():
         try:
-            lists = get_my_lists(app.state.lists_db_path, 'my_lists', 'all', app.state.ext_indexes_db_path, exclude_empty=False)
+            lists = get_my_lists(app.state.lists_db_path, 'my_lists', 'all', app.state.ext_indexes_db_path, exclude_empty=False, config_db_path=app.state.config_db_path)
             return JSONResponse(status_code=200, content={"success": True, "lists": lists})
         except Exception as e:
             log(f"Error fetching my lists: {e}", level=LOGERROR)
@@ -3129,7 +3154,15 @@ def app_factory(
                     dynamic_db = app.state.movies_dynamic_db_path
                 user = await get_t_user(app) or ""
                 results = get_internal_index_contents(
-                    app.state.ext_indexes_db_path, index_id, item_type, static_db, dynamic_db, user=user, tags_db_path=app.state.tags_db_path
+                    app.state.ext_indexes_db_path,
+                    index_id,
+                    item_type,
+                    static_db,
+                    dynamic_db,
+                    user=user,
+                    tags_db_path=app.state.tags_db_path,
+                    lists_db_path=app.state.lists_db_path,
+                    config_db_path=app.state.config_db_path,
                 )
                 from resources.lib.formatting_utils import format_image_url
                 for r in results:

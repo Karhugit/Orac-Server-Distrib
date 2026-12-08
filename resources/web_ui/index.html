@@ -1837,7 +1837,7 @@
                         <button class="filter-chip active" onclick="setMyListsFilter('all', this)">All</button>
                         <button class="filter-chip" onclick="setMyListsFilter('trakt', this)">Trakt</button>
                         <button class="filter-chip" onclick="setMyListsFilter('tmdb', this)">TMDb</button>
-                        <button class="filter-chip" onclick="setMyListsFilter('simkl', this)">Simkl</button>
+                        <button id="my-lists-chip-simkl" class="filter-chip" onclick="setMyListsFilter('simkl', this)">Simkl</button>
                         <button class="filter-chip" onclick="setMyListsFilter('mdblist', this)">MDBlist</button>
                         <button class="filter-chip" onclick="setMyListsFilter('punchplay', this)">PunchPlay</button>
                     </div>
@@ -2319,6 +2319,10 @@
                     <label style="display: flex; align-items: center; gap: 0.55rem; font-size: 0.85rem; color: var(--text-main); cursor: pointer; padding: 0.45rem 0;">
                         <input type="checkbox" id="prefetch-auto-delete" checked style="width: 16px; height: 16px; accent-color: #38bdf8;">
                         <span>Auto-delete watched episodes</span>
+                    </label>
+                    <label style="display: flex; align-items: center; gap: 0.55rem; font-size: 0.85rem; color: var(--text-main); cursor: pointer; padding: 0.45rem 0;">
+                        <input type="checkbox" id="prefetch-keep-in-cloud" checked style="width: 16px; height: 16px; accent-color: #38bdf8;">
+                        <span>Keep copy in Debrid cloud</span>
                     </label>
                     <div>
                         <label for="prefetch-min-quality" style="display: block; font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.3rem;">Minimum Quality (no max limit)</label>
@@ -5676,7 +5680,19 @@ Orac Server Port: 8000 (default)</div>
             const container = document.getElementById('my-lists-container');
             const totalBadge = document.getElementById('my-lists-badge');
             if (!container) return;
-            
+
+            const hasSimklLists = (rawMyLists || []).some(l => (l.source || '').toLowerCase() === 'simkl');
+            const simklChip = document.getElementById('my-lists-chip-simkl');
+            if (simklChip) {
+                simklChip.style.display = hasSimklLists ? '' : 'none';
+            }
+            if (!hasSimklLists && activeMyListsSource === 'simkl') {
+                activeMyListsSource = 'all';
+                document.querySelectorAll('#my-lists-provider-chips .filter-chip').forEach(c => c.classList.remove('active'));
+                const allChip = document.querySelector('#my-lists-provider-chips .filter-chip');
+                if (allChip) allChip.classList.add('active');
+            }
+
             const searchVal = (document.getElementById('my-lists-search')?.value || '').toLowerCase().trim();
             
             let filtered = rawMyLists;
@@ -8269,10 +8285,12 @@ Orac Server Port: 8000 (default)</div>
             if (updateInputs) {
                 const enEl = document.getElementById('prefetch-enabled');
                 const delEl = document.getElementById('prefetch-auto-delete');
+                const cloudEl = document.getElementById('prefetch-keep-in-cloud');
                 const qualEl = document.getElementById('prefetch-min-quality');
                 const gbEl = document.getElementById('prefetch-max-gb');
                 if (enEl) enEl.checked = Boolean(cfg.enabled);
                 if (delEl) delEl.checked = cfg.auto_delete_watched !== false;
+                if (cloudEl) cloudEl.checked = cfg.keep_in_cloud !== false;
                 if (qualEl) qualEl.value = cfg.min_quality || '1080p';
                 if (gbEl) gbEl.value = cfg.max_gb != null ? cfg.max_gb : 50;
             }
@@ -8328,6 +8346,7 @@ Orac Server Port: 8000 (default)</div>
             const payload = {
                 enabled: Boolean(document.getElementById('prefetch-enabled')?.checked),
                 auto_delete_watched: Boolean(document.getElementById('prefetch-auto-delete')?.checked),
+                keep_in_cloud: Boolean(document.getElementById('prefetch-keep-in-cloud')?.checked),
                 min_quality: document.getElementById('prefetch-min-quality')?.value || '1080p',
                 max_gb: Number(document.getElementById('prefetch-max-gb')?.value ?? 50),
             };

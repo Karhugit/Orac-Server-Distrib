@@ -67,11 +67,16 @@ def get_prefetch_config(config_db_path: str) -> Dict[str, Any]:
         get_config_value("nextep_prefetch_auto_delete_watched", config_db_path, "true"),
         True,
     )
+    keep_in_cloud = _parse_bool(
+        get_config_value("nextep_prefetch_keep_in_cloud", config_db_path, "true"),
+        True,
+    )
     return {
         "enabled": enabled,
         "min_quality": min_quality,
         "max_gb": max_gb,
         "auto_delete_watched": auto_delete_watched,
+        "keep_in_cloud": keep_in_cloud,
     }
 
 
@@ -96,12 +101,18 @@ def save_prefetch_config(data: Dict[str, Any], config_db_path: str) -> Dict[str,
         if "auto_delete_watched" in data
         else current["auto_delete_watched"]
     )
+    keep_in_cloud = (
+        _parse_bool(data.get("keep_in_cloud"), current["keep_in_cloud"])
+        if "keep_in_cloud" in data
+        else current["keep_in_cloud"]
+    )
 
     updates = {
         "nextep_prefetch_enabled": "true" if enabled else "false",
         "nextep_prefetch_min_quality": min_quality,
         "nextep_prefetch_max_gb": str(round(max_gb, 2)).rstrip("0").rstrip(".") if max_gb > 0 else "0",
         "nextep_prefetch_auto_delete_watched": "true" if auto_delete_watched else "false",
+        "nextep_prefetch_keep_in_cloud": "true" if keep_in_cloud else "false",
     }
     update_config_values(updates, config_db_path)
     return get_prefetch_config(config_db_path)
@@ -256,6 +267,7 @@ class NextEpisodePrefetcher:
             "min_quality": "1080p",
             "max_gb": 50.0,
             "auto_delete_watched": True,
+            "keep_in_cloud": True,
         }
         used_bytes = dm.get_prefetch_storage_bytes() if dm else 0
         cap_bytes = int(round(float(cfg.get("max_gb", 50.0)) * (1024 ** 3)))
@@ -502,7 +514,7 @@ class NextEpisodePrefetcher:
                     "info_hash": chosen.get("hash") or "",
                     "stream_url": chosen.get("stream_url") or "",
                     "mode": "cloud_and_local",
-                    "keep_in_cloud": True,
+                    "keep_in_cloud": bool(cfg.get("keep_in_cloud", True)),
                     "auto_prefetch": 1,
                     "estimated_bytes": _estimate_size_bytes(chosen),
                 })
