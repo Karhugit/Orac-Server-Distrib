@@ -4,6 +4,14 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.7] - 2026-12-11
+
+### Added
+- **Liberator 2 Client Settings Profiles & Main Menu Builder (`client_profiles.py`, `http_server.py`, `index.html`)** — Added server-stored Liberator 2 client settings profiles in `config.db` with revision-based polling (`GET /api/client_profiles/{name}?since_rev=`), a 4-sub-tab Web UI Profile Editor (**Browsing & UI**, **Playback**, **Source Appearance**, **Main Menu**), optional per-profile Main Menu management (`manage_menus` + `menu_items`), and live `/api/client_profiles/menu_catalog` picker for Built-in sections, Lists, Internal/External Indexes, and Tags.
+
+### Fixed
+- **AIOStreams Scraper Missing `total_seasons` Guard (`aiostreams.py`)** — Safely read `total_seasons` via `.get()` to prevent `KeyError` crashes when scraping TV episodes without total season counts.
+
 ## [1.6.6] - 2026-12-08
 
 ### Added

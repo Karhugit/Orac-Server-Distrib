@@ -1718,6 +1718,10 @@
                     Downloads
                     <span id="downloads-nav-badge" class="nav-badge" style="display: none;">0</span>
                 </button>
+                <button class="nav-tab" id="nav-profiles" onclick="switchTab('tab-profiles')">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+                    Client Profiles
+                </button>
                 <button class="nav-tab" id="nav-help" onclick="switchTab('tab-help')">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
                     Help & Diagnostics
@@ -2361,6 +2365,69 @@
                 </p>
                 <div id="downloads-list-container" style="display: flex; flex-direction: column; gap: 0.75rem;">
                     <div style="color: var(--text-muted); font-style: italic; text-align: center; padding: 2.5rem 1rem;">No downloads yet.</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- =====================================================================
+             TAB 5b: LIBERATOR 2 CLIENT PROFILES
+        ===================================================================== -->
+        <section id="tab-profiles" class="tab-pane">
+            <div style="display: grid; grid-template-columns: minmax(250px, 300px) 1fr; gap: 1.25rem; align-items: start;">
+                <!-- Left Pane: Profiles List -->
+                <div class="glass-panel">
+                    <div class="panel-title" style="justify-content: space-between; gap: 0.5rem;">
+                        <span>Liberator 2 Profiles</span>
+                        <button type="button" class="action-btn scrape" onclick="createClientProfile()" style="padding: 0.4rem 0.75rem; font-size: 0.78rem;">+ New Profile</button>
+                    </div>
+                    <p style="margin: 0 0 0.85rem 0; font-size: 0.8rem; color: var(--text-muted);">
+                        Shared Liberator 2 settings profiles. Clients set to <strong>Use Orac Profile Settings</strong> pull changes automatically (read-only on Kodi).
+                    </p>
+                    <div id="profiles-list-container" style="display: flex; flex-direction: column; gap: 0.45rem;">
+                        <div style="color: var(--text-muted); font-style: italic; padding: 1rem 0;">Loading profiles...</div>
+                    </div>
+                </div>
+
+                <!-- Right Pane: Profile Settings Editor -->
+                <div class="glass-panel" id="profile-editor-panel">
+                    <div class="panel-title" style="justify-content: space-between; flex-wrap: wrap; gap: 0.6rem;">
+                        <div style="display: flex; align-items: center; gap: 0.6rem;">
+                            <span id="profile-editor-title">Select a Profile</span>
+                            <span id="profile-rev-badge" class="badge neutral" style="font-size: 0.72rem; display: none;">rev #1</span>
+                        </div>
+                        <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;" id="profile-editor-actions">
+                            <button type="button" class="btn-secondary" onclick="cloneClientProfile()" style="padding: 0.4rem 0.75rem; font-size: 0.78rem;">Clone</button>
+                            <button type="button" class="btn-secondary" onclick="renameClientProfile()" style="padding: 0.4rem 0.75rem; font-size: 0.78rem;">Rename</button>
+                            <button type="button" class="btn-secondary" onclick="resetClientProfileDefaults()" style="padding: 0.4rem 0.75rem; font-size: 0.78rem;">Reset Defaults</button>
+                            <button type="button" class="btn-secondary" onclick="deleteClientProfile()" style="padding: 0.4rem 0.75rem; font-size: 0.78rem; color: #fb7185;">Delete</button>
+                            <button type="button" class="action-btn scrape" onclick="saveClientProfile()" style="padding: 0.4rem 0.85rem; font-size: 0.8rem;">💾 Save Profile</button>
+                        </div>
+                    </div>
+
+                    <div id="profile-editor-body" style="display: none;">
+                        <div style="margin-bottom: 0.85rem;">
+                            <label for="profile-description-input" style="display: block; font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.3rem;">Profile Description</label>
+                            <input type="text" id="profile-description-input" placeholder="e.g. Living room 4K setup" style="width: 100%; background: rgba(15, 23, 42, 0.75); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 0.45rem; padding: 0.45rem 0.7rem; font-size: 0.85rem;">
+                        </div>
+
+                        <!-- Profile Editor Sub-Tabs -->
+                        <div id="profile-subtabs-bar" style="display: flex; gap: 0.45rem; flex-wrap: wrap; border-bottom: 1px solid rgba(148, 163, 184, 0.18); padding-bottom: 0.65rem; margin-bottom: 0.85rem;">
+                            <button type="button" class="btn-secondary profile-subtab-btn" data-subtab="browsing" onclick="switchClientProfileSubTab('browsing')" style="padding: 0.4rem 0.85rem; font-size: 0.8rem;">Browsing &amp; UI</button>
+                            <button type="button" class="btn-secondary profile-subtab-btn" data-subtab="playback" onclick="switchClientProfileSubTab('playback')" style="padding: 0.4rem 0.85rem; font-size: 0.8rem;">Playback</button>
+                            <button type="button" class="btn-secondary profile-subtab-btn" data-subtab="appearance" onclick="switchClientProfileSubTab('appearance')" style="padding: 0.4rem 0.85rem; font-size: 0.8rem;">Source Appearance</button>
+                            <button type="button" class="btn-secondary profile-subtab-btn" data-subtab="main_menu" onclick="switchClientProfileSubTab('main_menu')" style="padding: 0.4rem 0.85rem; font-size: 0.8rem; display: inline-flex; align-items: center; gap: 0.4rem;">
+                                <span>Main Menu</span>
+                                <span id="profile-subtab-menu-pill" class="badge neutral" style="font-size: 0.65rem; padding: 0.1rem 0.4rem;">Local</span>
+                            </button>
+                        </div>
+
+                        <div id="profile-save-status" style="min-height: 1.1rem; font-size: 0.78rem; margin-bottom: 0.75rem;"></div>
+                        <div id="profile-schema-fields" style="display: flex; flex-direction: column; gap: 0.9rem;"></div>
+                        <div id="profile-main-menu-panel" style="display: none;"></div>
+                    </div>
+                    <div id="profile-editor-empty" style="color: var(--text-muted); font-style: italic; padding: 2rem 0.5rem;">
+                        Select or create a profile on the left to view and edit its settings.
+                    </div>
                 </div>
             </div>
         </section>
@@ -3555,6 +3622,8 @@ Orac Server Port: 8000 (default)</div>
                 fetchLocalFoldersConfig();
             } else if (tabId === 'tab-help') {
                 fetchDiagnostics();
+            } else if (tabId === 'tab-profiles') {
+                fetchClientProfiles();
             }
         }
 
@@ -8889,6 +8958,718 @@ Orac Server Port: 8000 (default)</div>
                 }
             }
             toggleDirBrowserModal(false);
+        }
+
+        // -------------------------------------------------------------
+        // CLIENT SETTINGS PROFILES
+        // -------------------------------------------------------------
+        let clientProfilesSchema = null;
+        let clientProfilesList = [];
+        let activeClientProfile = null;
+        let activeProfileSubTab = 'browsing';
+        let clientProfileMenuCatalog = null;
+        let activeMenuPickerTab = 'builtin';
+        let menuPickerOpen = false;
+        let menuPickerSearch = '';
+
+        function setProfileStatusMsg(text, isError = false) {
+            const el = document.getElementById('profile-save-status');
+            if (!el) return;
+            el.style.color = isError ? '#fb7185' : '#34d399';
+            el.textContent = text || '';
+        }
+
+        async function ensureClientProfileSchema() {
+            if (clientProfilesSchema) return clientProfilesSchema;
+            const res = await fetch('/api/client_profiles/schema');
+            const data = await res.json();
+            if (data.success && data.schema) {
+                clientProfilesSchema = data.schema;
+            }
+            return clientProfilesSchema;
+        }
+
+        async function ensureClientProfileMenuCatalog(forceRefresh = false) {
+            if (clientProfileMenuCatalog && !forceRefresh) return clientProfileMenuCatalog;
+            const res = await fetch('/api/client_profiles/menu_catalog');
+            const data = await res.json();
+            if (data.success && data.catalog) {
+                clientProfileMenuCatalog = data.catalog;
+            }
+            return clientProfileMenuCatalog;
+        }
+
+        async function fetchClientProfiles(selectName = null) {
+            try {
+                await ensureClientProfileSchema();
+                const res = await fetch('/api/client_profiles');
+                const data = await res.json();
+                if (!data.success) return;
+                clientProfilesList = data.profiles || [];
+                renderClientProfilesList();
+
+                const desired = selectName || (activeClientProfile && activeClientProfile.name) || (clientProfilesList[0] && clientProfilesList[0].name);
+                if (desired && clientProfilesList.some(p => p.name.toLowerCase() === desired.toLowerCase())) {
+                    await loadClientProfile(desired);
+                } else if (clientProfilesList.length > 0) {
+                    await loadClientProfile(clientProfilesList[0].name);
+                } else {
+                    activeClientProfile = null;
+                    renderClientProfileEditor();
+                }
+            } catch (e) {
+                console.error('Failed to fetch client profiles', e);
+                setProfileStatusMsg('Failed to load profiles: ' + e.message, true);
+            }
+        }
+
+        function renderClientProfilesList() {
+            const container = document.getElementById('profiles-list-container');
+            if (!container) return;
+            if (!clientProfilesList.length) {
+                container.innerHTML = '<div style="color: var(--text-muted); font-style: italic; padding: 1rem 0;">No profiles yet.</div>';
+                return;
+            }
+            const activeName = activeClientProfile ? activeClientProfile.name.toLowerCase() : '';
+            container.innerHTML = '';
+            clientProfilesList.forEach(p => {
+                const isSelected = p.name.toLowerCase() === activeName;
+                const row = document.createElement('div');
+                row.style.cssText = `padding: 0.65rem 0.75rem; border-radius: 0.5rem; cursor: pointer; border: 1px solid ${isSelected ? 'rgba(56, 189, 248, 0.55)' : 'rgba(148, 163, 184, 0.16)'}; background: ${isSelected ? 'rgba(56, 189, 248, 0.12)' : 'rgba(15, 23, 42, 0.45)'}; transition: all 0.15s ease;`;
+                row.onclick = () => loadClientProfile(p.name);
+                const menuBadge = p.manage_menus
+                    ? `<span class="badge" style="font-size: 0.64rem; background: rgba(56, 189, 248, 0.18); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35);">Menu (${p.menu_count || 0})</span>`
+                    : '';
+                row.innerHTML = `
+                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.4rem;">
+                        <span style="font-weight: 600; font-size: 0.88rem; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(p.name)}</span>
+                        <div style="display: flex; align-items: center; gap: 0.3rem; flex-shrink: 0;">
+                            ${menuBadge}
+                            <span class="badge neutral" style="font-size: 0.68rem;">rev #${p.revision || 1}</span>
+                        </div>
+                    </div>
+                    ${p.description ? `<div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(p.description)}</div>` : ''}
+                `;
+                container.appendChild(row);
+            });
+        }
+
+        async function loadClientProfile(name) {
+            try {
+                await ensureClientProfileSchema();
+                const res = await fetch(`/api/client_profiles/${encodeURIComponent(name)}`);
+                const data = await res.json();
+                if (!data.success || !data.profile) return;
+                activeClientProfile = data.profile;
+                if (!Array.isArray(activeClientProfile.menu_items) || !activeClientProfile.menu_items.length) {
+                    activeClientProfile.menu_items = JSON.parse(JSON.stringify((clientProfilesSchema && clientProfilesSchema.default_menu) || []));
+                }
+                setProfileStatusMsg('');
+                renderClientProfilesList();
+                renderClientProfileEditor();
+            } catch (e) {
+                console.error('Failed to load profile', e);
+                setProfileStatusMsg('Failed to load profile: ' + e.message, true);
+            }
+        }
+
+        function _profileFieldDomId(settingId) {
+            return 'prof-setting-' + settingId.replace(/[^a-zA-Z0-9_-]/g, '_');
+        }
+
+        function updateProfileColorSwatch(settingId) {
+            const sel = document.getElementById(_profileFieldDomId(settingId));
+            const domId = _profileFieldDomId(settingId);
+            const dot = document.getElementById(domId + '-swatch');
+            const card = document.getElementById(domId + '-card');
+            if (!sel || !clientProfilesSchema) return;
+            const entry = (clientProfilesSchema.colors || []).find(c => c.value === sel.value);
+            const hex = entry ? entry.hex : '#38BDF8';
+            if (dot) dot.style.background = hex;
+            if (card) card.style.borderLeftColor = hex;
+        }
+
+        function syncVisibleProfileFieldsToState() {
+            if (!activeClientProfile) return;
+            const descEl = document.getElementById('profile-description-input');
+            if (descEl) {
+                activeClientProfile.description = descEl.value;
+            }
+            if (!activeClientProfile.settings) {
+                activeClientProfile.settings = {};
+            }
+            if (clientProfilesSchema) {
+                (clientProfilesSchema.categories || []).forEach(cat => {
+                    (cat.groups || []).forEach(grp => {
+                        (grp.settings || []).forEach(spec => {
+                            const el = document.getElementById(_profileFieldDomId(spec.id));
+                            if (!el) return;
+                            if (spec.type === 'bool') {
+                                activeClientProfile.settings[spec.id] = Boolean(el.checked);
+                            } else if (spec.type === 'int' || (spec.type === 'select' && spec.value_type === 'int')) {
+                                activeClientProfile.settings[spec.id] = parseInt(el.value, 10);
+                            } else {
+                                activeClientProfile.settings[spec.id] = el.value;
+                            }
+                        });
+                    });
+                });
+            }
+            const manageEl = document.getElementById('profile-manage-menus-toggle');
+            if (manageEl) {
+                activeClientProfile.manage_menus = Boolean(manageEl.checked);
+            }
+            if (Array.isArray(activeClientProfile.menu_items)) {
+                activeClientProfile.menu_items.forEach((item, idx) => {
+                    const nameEl = document.getElementById(`prof-menu-name-${idx}`);
+                    if (nameEl) item.name = nameEl.value;
+                    const iconEl = document.getElementById(`prof-menu-icon-${idx}`);
+                    if (iconEl) item.icon = iconEl.value;
+                });
+            }
+        }
+
+        function switchClientProfileSubTab(subTabId) {
+            syncVisibleProfileFieldsToState();
+            activeProfileSubTab = subTabId || 'browsing';
+            renderClientProfileEditor();
+        }
+
+        function _updateProfileSubTabBarUI() {
+            const buttons = document.querySelectorAll('#profile-subtabs-bar .profile-subtab-btn');
+            buttons.forEach(btn => {
+                const isActive = btn.dataset.subtab === activeProfileSubTab;
+                btn.style.background = isActive ? 'rgba(56, 189, 248, 0.2)' : '';
+                btn.style.borderColor = isActive ? 'rgba(56, 189, 248, 0.65)' : '';
+                btn.style.color = isActive ? '#38bdf8' : '';
+                btn.style.fontWeight = isActive ? '600' : '';
+            });
+            const pill = document.getElementById('profile-subtab-menu-pill');
+            if (pill && activeClientProfile) {
+                const managed = Boolean(activeClientProfile.manage_menus);
+                const count = Array.isArray(activeClientProfile.menu_items) ? activeClientProfile.menu_items.length : 0;
+                pill.textContent = managed ? `Orac (${count})` : 'Local';
+                pill.style.background = managed ? 'rgba(56, 189, 248, 0.22)' : 'rgba(148, 163, 184, 0.16)';
+                pill.style.color = managed ? '#38bdf8' : 'var(--text-muted)';
+            }
+        }
+
+        function renderClientProfileEditor() {
+            const titleEl = document.getElementById('profile-editor-title');
+            const revEl = document.getElementById('profile-rev-badge');
+            const bodyEl = document.getElementById('profile-editor-body');
+            const emptyEl = document.getElementById('profile-editor-empty');
+            const descInput = document.getElementById('profile-description-input');
+            const fieldsEl = document.getElementById('profile-schema-fields');
+            const menuPanelEl = document.getElementById('profile-main-menu-panel');
+
+            if (!activeClientProfile || !clientProfilesSchema) {
+                if (titleEl) titleEl.textContent = 'Select a Profile';
+                if (revEl) revEl.style.display = 'none';
+                if (bodyEl) bodyEl.style.display = 'none';
+                if (emptyEl) emptyEl.style.display = '';
+                return;
+            }
+
+            titleEl.textContent = activeClientProfile.name;
+            revEl.textContent = `rev #${activeClientProfile.revision || 1}`;
+            revEl.style.display = '';
+            bodyEl.style.display = '';
+            emptyEl.style.display = 'none';
+            descInput.value = activeClientProfile.description || '';
+
+            _updateProfileSubTabBarUI();
+
+            if (activeProfileSubTab === 'main_menu') {
+                fieldsEl.style.display = 'none';
+                menuPanelEl.style.display = '';
+                renderClientProfileMainMenu();
+                return;
+            }
+
+            menuPanelEl.style.display = 'none';
+            fieldsEl.style.display = 'flex';
+            fieldsEl.innerHTML = '';
+
+            const values = activeClientProfile.settings || {};
+            const colors = clientProfilesSchema.colors || [];
+            const cat = (clientProfilesSchema.categories || []).find(c => c.id === activeProfileSubTab)
+                || (clientProfilesSchema.categories || [])[0];
+            if (!cat) return;
+
+            (cat.groups || []).forEach(grp => {
+                const grpCard = document.createElement('div');
+                grpCard.style.cssText = 'border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 0.65rem; padding: 0.85rem 1rem; background: rgba(15, 23, 42, 0.35);';
+                const isColorGroup = (grp.settings || []).length > 0 && (grp.settings || []).every(s => s.type === 'color');
+                const gridCols = isColorGroup
+                    ? 'repeat(auto-fill, minmax(195px, 1fr))'
+                    : 'repeat(auto-fit, minmax(235px, 1fr))';
+
+                let groupsHtml = `<div style="font-size: 0.78rem; font-weight: 700; color: #38bdf8; text-transform: uppercase; letter-spacing: 0.04em; margin: 0 0 0.65rem 0;">${escapeHtml(grp.label)}</div>`;
+                groupsHtml += `<div style="display: grid; grid-template-columns: ${gridCols}; gap: 0.7rem 0.9rem; align-items: end;">`;
+
+                (grp.settings || []).forEach(spec => {
+                    const domId = _profileFieldDomId(spec.id);
+                    const val = values[spec.id] !== undefined ? values[spec.id] : spec.default;
+
+                    if (spec.type === 'bool') {
+                        groupsHtml += `
+                            <label style="display: flex; align-items: center; gap: 0.55rem; font-size: 0.84rem; color: var(--text-main); cursor: pointer; padding: 0.45rem 0.6rem; border-radius: 0.45rem; background: rgba(15, 23, 42, 0.42); border: 1px solid rgba(148, 163, 184, 0.12);">
+                                <input type="checkbox" id="${domId}" ${val ? 'checked' : ''} style="width: 16px; height: 16px; accent-color: #38bdf8; flex-shrink: 0;">
+                                <span>${escapeHtml(spec.label)}</span>
+                            </label>
+                        `;
+                    } else if (spec.type === 'int') {
+                        groupsHtml += `
+                            <div>
+                                <label for="${domId}" style="display: block; font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.28rem;">${escapeHtml(spec.label)}</label>
+                                <input type="number" id="${domId}" min="${spec.min ?? 0}" max="${spec.max ?? 999}" step="${spec.step ?? 1}" value="${Number(val)}" style="width: 100%; background: rgba(15, 23, 42, 0.75); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 0.45rem; padding: 0.42rem 0.65rem; font-size: 0.84rem;">
+                            </div>
+                        `;
+                    } else if (spec.type === 'select') {
+                        const opts = (spec.options || []).map(o => `<option value="${escapeHtml(String(o.value))}" ${String(val) === String(o.value) ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('');
+                        groupsHtml += `
+                            <div>
+                                <label for="${domId}" style="display: block; font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.28rem;">${escapeHtml(spec.label)}</label>
+                                <select id="${domId}" style="width: 100%; background: rgba(15, 23, 42, 0.75); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 0.45rem; padding: 0.42rem 0.65rem; font-size: 0.84rem;">${opts}</select>
+                            </div>
+                        `;
+                    } else if (spec.type === 'color') {
+                        const colorMatch = colors.find(c => c.value === String(val).toUpperCase());
+                        const hex = colorMatch ? colorMatch.hex : '#38BDF8';
+                        const opts = colors.map(c => `<option value="${escapeHtml(c.value)}" ${String(val).toUpperCase() === c.value ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('');
+                        groupsHtml += `
+                            <div id="${domId}-card" style="padding: 0.5rem 0.6rem; border-radius: 0.45rem; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148, 163, 184, 0.16); border-left: 4px solid ${hex};">
+                                <label for="${domId}" style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.35rem;">
+                                    <span id="${domId}-swatch" style="width: 12px; height: 12px; border-radius: 999px; background: ${hex}; border: 1px solid rgba(255,255,255,0.3); flex-shrink: 0;"></span>
+                                    <span>${escapeHtml(spec.label)}</span>
+                                </label>
+                                <select id="${domId}" onchange="updateProfileColorSwatch('${escapeJs(spec.id)}')" style="width: 100%; background: rgba(15, 23, 42, 0.85); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 0.4rem; padding: 0.35rem 0.5rem; font-size: 0.8rem;">${opts}</select>
+                            </div>
+                        `;
+                    }
+                });
+
+                groupsHtml += '</div>';
+                grpCard.innerHTML = groupsHtml;
+                fieldsEl.appendChild(grpCard);
+            });
+        }
+
+        function _describeMenuItemRoute(item) {
+            const mode = item.mode || '';
+            const params = item.params || {};
+            if (mode === 'lists.build_list') {
+                return `List (${(params.source || 'list').toUpperCase()})`;
+            }
+            if (mode === 'indexer.internal_view') {
+                return `Internal Index (${params.item_type || 'media'})`;
+            }
+            if (mode === 'indexer.external_discover') {
+                return `Discover Index (${params.media_type || 'movie'})`;
+            }
+            if (mode === 'tags.list') {
+                return 'Tag';
+            }
+            return 'Built-in';
+        }
+
+        function toggleProfileManageMenus(checked) {
+            if (!activeClientProfile) return;
+            syncVisibleProfileFieldsToState();
+            activeClientProfile.manage_menus = Boolean(checked);
+            if (activeClientProfile.manage_menus && (!Array.isArray(activeClientProfile.menu_items) || !activeClientProfile.menu_items.length)) {
+                activeClientProfile.menu_items = JSON.parse(JSON.stringify((clientProfilesSchema && clientProfilesSchema.default_menu) || []));
+            }
+            _updateProfileSubTabBarUI();
+            renderClientProfileMainMenu();
+        }
+
+        function moveProfileMenuItem(index, delta) {
+            if (!activeClientProfile || !Array.isArray(activeClientProfile.menu_items)) return;
+            syncVisibleProfileFieldsToState();
+            const items = activeClientProfile.menu_items;
+            const target = index + delta;
+            if (target < 0 || target >= items.length) return;
+            const [moved] = items.splice(index, 1);
+            items.splice(target, 0, moved);
+            renderClientProfileMainMenu();
+        }
+
+        function removeProfileMenuItem(index) {
+            if (!activeClientProfile || !Array.isArray(activeClientProfile.menu_items)) return;
+            syncVisibleProfileFieldsToState();
+            if (activeClientProfile.menu_items.length <= 1) {
+                setProfileStatusMsg('Main Menu must have at least 1 item.', true);
+                return;
+            }
+            activeClientProfile.menu_items.splice(index, 1);
+            _updateProfileSubTabBarUI();
+            renderClientProfileMainMenu();
+        }
+
+        function resetProfileMenuDefaults() {
+            if (!activeClientProfile || !clientProfilesSchema) return;
+            syncVisibleProfileFieldsToState();
+            activeClientProfile.menu_items = JSON.parse(JSON.stringify(clientProfilesSchema.default_menu || []));
+            _updateProfileSubTabBarUI();
+            renderClientProfileMainMenu();
+            setProfileStatusMsg('Reset Main Menu to defaults (click Save Profile to apply).');
+        }
+
+        async function toggleProfileMenuPicker(forceState = null) {
+            syncVisibleProfileFieldsToState();
+            menuPickerOpen = forceState !== null ? Boolean(forceState) : !menuPickerOpen;
+            if (menuPickerOpen) {
+                await ensureClientProfileMenuCatalog();
+            }
+            renderClientProfileMainMenu();
+        }
+
+        async function refreshProfileMenuCatalog() {
+            syncVisibleProfileFieldsToState();
+            await ensureClientProfileMenuCatalog(true);
+            renderClientProfileMainMenu();
+        }
+
+        function switchProfileMenuPickerTab(tabKey) {
+            activeMenuPickerTab = tabKey || 'builtin';
+            renderProfileMenuPickerBody();
+        }
+
+        function filterProfileMenuPicker(query) {
+            menuPickerSearch = query || '';
+            renderProfileMenuPickerBody();
+        }
+
+        function addMenuItemFromCatalog(groupKey, idx) {
+            if (!activeClientProfile || !clientProfileMenuCatalog) return;
+            syncVisibleProfileFieldsToState();
+            let list = [];
+            if (groupKey === 'builtin') list = clientProfileMenuCatalog.builtin || [];
+            else if (groupKey === 'lists') list = clientProfileMenuCatalog.lists || [];
+            else if (groupKey === 'indexes') {
+                list = [
+                    ...(clientProfileMenuCatalog.internal_indexes || []),
+                    ...(clientProfileMenuCatalog.external_indexes || []),
+                ];
+            } else if (groupKey === 'tags') list = clientProfileMenuCatalog.tags || [];
+
+            const picked = list[idx];
+            if (!picked) return;
+            const entry = {
+                name: picked.name || 'Menu Item',
+                mode: picked.mode,
+                icon: picked.icon || 'folder',
+                is_folder: picked.is_folder !== false,
+            };
+            if (picked.params && Object.keys(picked.params).length > 0) {
+                entry.params = Object.assign({}, picked.params);
+            }
+            if (!Array.isArray(activeClientProfile.menu_items)) {
+                activeClientProfile.menu_items = [];
+            }
+            activeClientProfile.menu_items.push(entry);
+            _updateProfileSubTabBarUI();
+            renderClientProfileMainMenu();
+            setProfileStatusMsg(`Added "${entry.name}" to Main Menu (click Save Profile to apply).`);
+        }
+
+        function renderProfileMenuPickerBody() {
+            const tabsEl = document.getElementById('profile-menu-picker-tabs');
+            const listEl = document.getElementById('profile-menu-picker-list');
+            if (!tabsEl || !listEl) return;
+
+            const tabDefs = [
+                { key: 'builtin', label: 'Built-in' },
+                { key: 'lists', label: 'Lists' },
+                { key: 'indexes', label: 'Indexes' },
+                { key: 'tags', label: 'Tags' },
+            ];
+            tabsEl.innerHTML = tabDefs.map(t => {
+                const active = t.key === activeMenuPickerTab;
+                return `<button type="button" class="btn-secondary" onclick="switchProfileMenuPickerTab('${t.key}')" style="padding: 0.3rem 0.7rem; font-size: 0.76rem; ${active ? 'background: rgba(56, 189, 248, 0.2); border-color: rgba(56, 189, 248, 0.6); color: #38bdf8; font-weight: 600;' : ''}">${t.label}</button>`;
+            }).join('');
+
+            if (!clientProfileMenuCatalog) {
+                listEl.innerHTML = '<div style="color: var(--text-muted); padding: 0.75rem; font-size: 0.82rem;">Loading catalog...</div>';
+                return;
+            }
+
+            let rawItems = [];
+            if (activeMenuPickerTab === 'builtin') {
+                rawItems = (clientProfileMenuCatalog.builtin || []).map((item, idx) => ({ item, idx, sub: item.category || 'Built-in' }));
+            } else if (activeMenuPickerTab === 'lists') {
+                rawItems = (clientProfileMenuCatalog.lists || []).map((item, idx) => ({ item, idx, sub: item.subtitle || 'List' }));
+            } else if (activeMenuPickerTab === 'indexes') {
+                const combined = [
+                    ...(clientProfileMenuCatalog.internal_indexes || []),
+                    ...(clientProfileMenuCatalog.external_indexes || []),
+                ];
+                rawItems = combined.map((item, idx) => ({ item, idx, sub: item.subtitle || 'Index' }));
+            } else if (activeMenuPickerTab === 'tags') {
+                rawItems = (clientProfileMenuCatalog.tags || []).map((item, idx) => ({ item, idx, sub: item.subtitle || 'Tag' }));
+            }
+
+            const q = (menuPickerSearch || '').trim().toLowerCase();
+            const filtered = q
+                ? rawItems.filter(r =>
+                    (r.item.name || '').toLowerCase().includes(q)
+                    || (r.sub || '').toLowerCase().includes(q)
+                    || (r.item.mode || '').toLowerCase().includes(q)
+                )
+                : rawItems;
+
+            if (!filtered.length) {
+                listEl.innerHTML = `<div style="color: var(--text-muted); padding: 0.75rem; font-size: 0.82rem; font-style: italic;">No matching items in ${escapeHtml(activeMenuPickerTab)}.</div>`;
+                return;
+            }
+
+            listEl.innerHTML = filtered.map(r => `
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; padding: 0.45rem 0.6rem; border-radius: 0.4rem; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148, 163, 184, 0.14);">
+                    <div style="min-width: 0;">
+                        <div style="font-size: 0.83rem; font-weight: 600; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(r.item.name)}</div>
+                        <div style="font-size: 0.72rem; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(r.sub)} &middot; <span style="opacity: 0.75;">${escapeHtml(r.item.mode)}</span></div>
+                    </div>
+                    <button type="button" class="action-btn scrape" onclick="addMenuItemFromCatalog('${escapeJs(activeMenuPickerTab)}', ${r.idx})" style="padding: 0.28rem 0.65rem; font-size: 0.74rem; flex-shrink: 0;">+ Add</button>
+                </div>
+            `).join('');
+        }
+
+        function renderClientProfileMainMenu() {
+            const container = document.getElementById('profile-main-menu-panel');
+            if (!container || !activeClientProfile) return;
+
+            const managed = Boolean(activeClientProfile.manage_menus);
+            const items = Array.isArray(activeClientProfile.menu_items) ? activeClientProfile.menu_items : [];
+            const iconOptions = (clientProfilesSchema && clientProfilesSchema.menu_icons) || [];
+
+            let html = `
+                <div style="border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 0.65rem; padding: 0.85rem 1rem; background: rgba(15, 23, 42, 0.38); margin-bottom: 0.85rem;">
+                    <label style="display: flex; align-items: flex-start; gap: 0.65rem; cursor: pointer;">
+                        <input type="checkbox" id="profile-manage-menus-toggle" ${managed ? 'checked' : ''} onchange="toggleProfileManageMenus(this.checked)" style="width: 17px; height: 17px; margin-top: 0.15rem; accent-color: #38bdf8; flex-shrink: 0;">
+                        <div>
+                            <div style="font-size: 0.9rem; font-weight: 600; color: var(--text-main);">Manage Main Menu in this profile</div>
+                            <div style="font-size: 0.78rem; color: var(--text-muted); margin-top: 0.2rem;">
+                                When enabled, Liberator 2 devices using this profile receive this exact Main Menu (read-only on Kodi; local menus are backed up and restored if switched off).
+                            </div>
+                        </div>
+                    </label>
+                </div>
+            `;
+
+            if (!managed) {
+                html += `
+                    <div style="border: 1px dashed rgba(148, 163, 184, 0.25); border-radius: 0.65rem; padding: 1.25rem 1rem; color: var(--text-muted); font-size: 0.83rem; text-align: center;">
+                        Main Menu management is off for this profile. Each Kodi device keeps and edits its own local Main Menu independently.
+                        <br>Enable the toggle above to push a shared Main Menu from Orac.
+                    </div>
+                `;
+                container.innerHTML = html;
+                return;
+            }
+
+            html += `
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 0.75rem;">
+                    <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                        <button type="button" class="action-btn scrape" onclick="toggleProfileMenuPicker()" style="padding: 0.4rem 0.8rem; font-size: 0.79rem;">${menuPickerOpen ? 'Hide Item Picker' : '+ Add Menu Item'}</button>
+                        <button type="button" class="btn-secondary" onclick="resetProfileMenuDefaults()" style="padding: 0.4rem 0.75rem; font-size: 0.78rem;">Reset to Default Menu</button>
+                    </div>
+                    <span class="badge neutral" style="font-size: 0.74rem;">${items.length} menu item${items.length === 1 ? '' : 's'}</span>
+                </div>
+            `;
+
+            if (menuPickerOpen) {
+                html += `
+                    <div id="profile-menu-picker" style="border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 0.65rem; padding: 0.85rem; background: rgba(15, 23, 42, 0.58); margin-bottom: 0.9rem;">
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.65rem;">
+                            <div id="profile-menu-picker-tabs" style="display: flex; gap: 0.4rem; flex-wrap: wrap;"></div>
+                            <div style="display: flex; align-items: center; gap: 0.4rem;">
+                                <input type="text" id="profile-menu-picker-search" value="${escapeHtml(menuPickerSearch)}" oninput="filterProfileMenuPicker(this.value)" placeholder="Filter items..." style="background: rgba(15, 23, 42, 0.85); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 0.4rem; padding: 0.32rem 0.6rem; font-size: 0.78rem; width: 170px;">
+                                <button type="button" class="btn-secondary" onclick="refreshProfileMenuCatalog()" title="Refresh Lists/Indexes/Tags from Orac" style="padding: 0.32rem 0.55rem; font-size: 0.75rem;">&#8635;</button>
+                            </div>
+                        </div>
+                        <div id="profile-menu-picker-list" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 0.45rem; max-height: 270px; overflow-y: auto; padding-right: 0.2rem;"></div>
+                    </div>
+                `;
+            }
+
+            html += '<div style="display: flex; flex-direction: column; gap: 0.5rem;">';
+            items.forEach((item, idx) => {
+                const isFirst = idx === 0;
+                const isLast = idx === items.length - 1;
+                const iconOpts = iconOptions.map(o => `<option value="${escapeHtml(o.value)}" ${item.icon === o.value ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('');
+                const hasCustomIcon = item.icon && !iconOptions.some(o => o.value === item.icon);
+                const fullIconOpts = (hasCustomIcon ? `<option value="${escapeHtml(item.icon)}" selected>${escapeHtml(item.icon)}</option>` : '') + iconOpts;
+                const routeDesc = _describeMenuItemRoute(item);
+
+                html += `
+                    <div style="display: grid; grid-template-columns: 28px 66px minmax(150px, 1.4fr) minmax(135px, 1fr) auto auto; gap: 0.5rem; align-items: center; padding: 0.5rem 0.65rem; border-radius: 0.5rem; background: rgba(15, 23, 42, 0.48); border: 1px solid rgba(148, 163, 184, 0.16);">
+                        <span style="font-size: 0.76rem; color: var(--text-muted); text-align: center; font-weight: 600;">${idx + 1}</span>
+                        <div style="display: flex; gap: 0.25rem;">
+                            <button type="button" class="btn-secondary" onclick="moveProfileMenuItem(${idx}, -1)" ${isFirst ? 'disabled' : ''} title="Move Up" style="padding: 0.25rem 0.42rem; font-size: 0.72rem; ${isFirst ? 'opacity: 0.35; cursor: default;' : ''}">&#9650;</button>
+                            <button type="button" class="btn-secondary" onclick="moveProfileMenuItem(${idx}, 1)" ${isLast ? 'disabled' : ''} title="Move Down" style="padding: 0.25rem 0.42rem; font-size: 0.72rem; ${isLast ? 'opacity: 0.35; cursor: default;' : ''}">&#9660;</button>
+                        </div>
+                        <input type="text" id="prof-menu-name-${idx}" value="${escapeHtml(item.name || '')}" onchange="activeClientProfile.menu_items[${idx}].name = this.value" placeholder="Menu label" style="width: 100%; background: rgba(15, 23, 42, 0.8); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.26); border-radius: 0.4rem; padding: 0.34rem 0.55rem; font-size: 0.82rem;">
+                        <select id="prof-menu-icon-${idx}" onchange="activeClientProfile.menu_items[${idx}].icon = this.value" style="width: 100%; background: rgba(15, 23, 42, 0.8); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.26); border-radius: 0.4rem; padding: 0.34rem 0.45rem; font-size: 0.8rem;">${fullIconOpts}</select>
+                        <span class="badge neutral" title="${escapeHtml(item.mode || '')}" style="font-size: 0.68rem; white-space: nowrap;">${escapeHtml(routeDesc)}</span>
+                        <button type="button" class="btn-secondary" onclick="removeProfileMenuItem(${idx})" ${items.length <= 1 ? 'disabled' : ''} title="Remove item" style="padding: 0.28rem 0.52rem; font-size: 0.74rem; color: #fb7185; ${items.length <= 1 ? 'opacity: 0.35; cursor: default;' : ''}">&#10005;</button>
+                    </div>
+                `;
+            });
+            html += '</div>';
+
+            container.innerHTML = html;
+            if (menuPickerOpen) {
+                renderProfileMenuPickerBody();
+            }
+        }
+
+        function collectClientProfileSettingsFromForm() {
+            syncVisibleProfileFieldsToState();
+            return Object.assign({}, (activeClientProfile && activeClientProfile.settings) || {});
+        }
+
+        async function saveClientProfile() {
+            if (!activeClientProfile) return;
+            syncVisibleProfileFieldsToState();
+            const payload = {
+                description: activeClientProfile.description || '',
+                settings: Object.assign({}, activeClientProfile.settings || {}),
+                manage_menus: Boolean(activeClientProfile.manage_menus),
+                menu_items: activeClientProfile.menu_items || [],
+            };
+            try {
+                const res = await fetch(`/api/client_profiles/${encodeURIComponent(activeClientProfile.name)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    setProfileStatusMsg(data.error || 'Failed to save profile', true);
+                    return;
+                }
+                activeClientProfile = data.profile;
+                setProfileStatusMsg(`Saved "${activeClientProfile.name}" (rev #${activeClientProfile.revision}).`);
+                await fetchClientProfiles(activeClientProfile.name);
+            } catch (e) {
+                setProfileStatusMsg('Save error: ' + e.message, true);
+            }
+        }
+
+        async function createClientProfile() {
+            const name = prompt('New profile name:');
+            if (!name || !name.trim()) return;
+            try {
+                const res = await fetch('/api/client_profiles', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: name.trim() }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    alert(data.error || 'Could not create profile');
+                    return;
+                }
+                await fetchClientProfiles(data.profile.name);
+                setProfileStatusMsg(`Created profile "${data.profile.name}".`);
+            } catch (e) {
+                alert('Error creating profile: ' + e.message);
+            }
+        }
+
+        async function cloneClientProfile() {
+            if (!activeClientProfile) return;
+            syncVisibleProfileFieldsToState();
+            const name = prompt(`Clone "${activeClientProfile.name}" as:`, `${activeClientProfile.name} Copy`);
+            if (!name || !name.trim()) return;
+            try {
+                const res = await fetch('/api/client_profiles', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name: name.trim(),
+                        description: activeClientProfile.description || '',
+                        settings: Object.assign({}, activeClientProfile.settings || {}),
+                        manage_menus: Boolean(activeClientProfile.manage_menus),
+                        menu_items: activeClientProfile.menu_items || [],
+                    }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    alert(data.error || 'Could not clone profile');
+                    return;
+                }
+                await fetchClientProfiles(data.profile.name);
+                setProfileStatusMsg(`Cloned to "${data.profile.name}".`);
+            } catch (e) {
+                alert('Error cloning profile: ' + e.message);
+            }
+        }
+
+        async function renameClientProfile() {
+            if (!activeClientProfile) return;
+            syncVisibleProfileFieldsToState();
+            const newName = prompt('Rename profile to:', activeClientProfile.name);
+            if (!newName || !newName.trim() || newName.trim() === activeClientProfile.name) return;
+            try {
+                const res = await fetch(`/api/client_profiles/${encodeURIComponent(activeClientProfile.name)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        new_name: newName.trim(),
+                        description: activeClientProfile.description || '',
+                        settings: Object.assign({}, activeClientProfile.settings || {}),
+                        manage_menus: Boolean(activeClientProfile.manage_menus),
+                        menu_items: activeClientProfile.menu_items || [],
+                    }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    alert(data.error || 'Could not rename profile');
+                    return;
+                }
+                await fetchClientProfiles(data.profile.name);
+                setProfileStatusMsg(`Renamed profile to "${data.profile.name}".`);
+            } catch (e) {
+                alert('Error renaming profile: ' + e.message);
+            }
+        }
+
+        async function deleteClientProfile() {
+            if (!activeClientProfile) return;
+            if (!confirm(`Delete profile "${activeClientProfile.name}"?`)) return;
+            try {
+                const res = await fetch(`/api/client_profiles/${encodeURIComponent(activeClientProfile.name)}`, {
+                    method: 'DELETE',
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    alert(data.error || 'Could not delete profile');
+                    return;
+                }
+                activeClientProfile = null;
+                await fetchClientProfiles();
+            } catch (e) {
+                alert('Error deleting profile: ' + e.message);
+            }
+        }
+
+        function resetClientProfileDefaults() {
+            if (!activeClientProfile || !clientProfilesSchema) return;
+            syncVisibleProfileFieldsToState();
+            const defaults = {};
+            (clientProfilesSchema.categories || []).forEach(cat => {
+                (cat.groups || []).forEach(grp => {
+                    (grp.settings || []).forEach(spec => {
+                        defaults[spec.id] = spec.default;
+                    });
+                });
+            });
+            activeClientProfile.settings = defaults;
+            renderClientProfileEditor();
+            setProfileStatusMsg('Reset settings to defaults (click Save Profile to apply).');
         }
 
     </script>

@@ -137,11 +137,11 @@ class source:
 		try:
 			title = data['tvshowtitle'] if 'tvshowtitle' in data else data['title']
 			title = title.replace('&', 'and').replace('Special Victims Unit', 'SVU').replace('/', ' ')
-			aliases = data['aliases']
-			episode_title = data['title'] if 'tvshowtitle' in data else None
-			total_seasons = data['total_seasons'] if 'tvshowtitle' in data else None
-			year = data['year']
-			imdb = data['imdb']
+			aliases = data.get('aliases', [])
+			episode_title = data.get('title') if 'tvshowtitle' in data else None
+			total_seasons = data.get('total_seasons') if 'tvshowtitle' in data else None
+			year = data.get('year', '')
+			imdb = data.get('imdb', '')
 			if 'tvshowtitle' in data:
 				season = data['season']
 				episode = data['episode']

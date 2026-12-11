@@ -4880,6 +4880,294 @@ def app_factory(
         status = prefetcher.get_status() if prefetcher else None
         return JSONResponse(status_code=200, content={"success": True, "deleted": deleted, "status": status})
 
+    @app.get("/api/client_profiles/schema")
+    async def api_client_profiles_schema():
+        from resources.lib.client_profiles import get_settings_schema
+        return JSONResponse(status_code=200, content={"success": True, "schema": get_settings_schema()})
+
+    def _build_profile_menu_catalog():
+        from resources.lib.client_profiles import BUILTIN_MENU_ITEMS, MENU_ICON_OPTIONS, default_main_menu
+        from resources.lib.tags_handler import get_all_tags_with_counts
+
+        list_items = []
+        seen_lists = set()
+        try:
+            for list_type, loader in (("my_lists", get_my_lists), ("generic_lists", get_generic_lists)):
+                for item_type in ("movie", "tvshow"):
+                    entries = loader(
+                        app.state.lists_db_path,
+                        list_type,
+                        item_type,
+                        app.state.ext_indexes_db_path,
+                        config_db_path=app.state.config_db_path,
+                    ) or []
+                    for entry in entries:
+                        list_id = str(entry.get("list_id") or "")
+                        if list_id.startswith("tmdb:index:"):
+                            continue
+                        raw_name = entry.get("name") or entry.get("slug") or "Unnamed List"
+                        slug = entry.get("slug") or raw_name
+                        owner = entry.get("owner") or entry.get("user") or ""
+                        source = (entry.get("source") or "unknown").lower()
+                        dedupe_key = (list_type, source, list_id, slug, item_type)
+                        if dedupe_key in seen_lists:
+                            continue
+                        seen_lists.add(dedupe_key)
+                        display_name = " ".join(w.capitalize() for w in str(raw_name).split())
+                        type_label = "Movies" if item_type == "movie" else "TV Shows"
+                        kind_label = "My Lists" if list_type == "my_lists" else "Generic"
+                        subtitle_parts = [source.upper(), kind_label, type_label]
+                        if owner and owner.lower() != source:
+                            subtitle_parts.append(owner)
+                        list_items.append({
+                            "name": display_name,
+                            "subtitle": " • ".join(subtitle_parts),
+                            "source": source,
+                            "list_type": list_type,
+                            "item_type": item_type,
+                            "mode": "lists.build_list",
+                            "icon": source if source in ("trakt", "tmdb", "imdb") else "lists",
+                            "is_folder": True,
+                            "params": {
+                                "list_type": list_type,
+                                "list_name": raw_name,
+                                "item_type": item_type,
+                                "user": owner,
+                                "slug": slug,
+                                "list_id": list_id,
+                                "source": source,
+                            },
+                        })
+        except Exception as exc:
+            log(f"[ClientProfiles] Error loading lists for menu catalog: {exc}", level=LOGERROR)
+
+        internal_indexes = []
+        try:
+            for idx in get_internal_indexes(app.state.ext_indexes_db_path, None) or []:
+                idx_id = idx.get("id") or "Unnamed Index"
+                media_type = idx.get("media_type") or "movie"
+                p_dict = idx.get("parameters") or {}
+                if isinstance(p_dict, str):
+                    try:
+                        p_dict = json.loads(p_dict)
+                    except (ValueError, TypeError):
+                        p_dict = {}
+                is_random = p_dict.get("sort_by") == "random" or p_dict.get("sort_by_tv") == "random"
+                with_lists = [x.strip().lower() for x in str(p_dict.get("with_lists", "")).split(",") if x.strip()]
+                has_next_ep = "orac|next_episodes" in with_lists
+                internal_indexes.append({
+                    "name": idx_id,
+                    "subtitle": f"Internal Index • {media_type}",
+                    "kind": "internal",
+                    "media_type": media_type,
+                    "mode": "indexer.internal_view",
+                    "icon": "lists",
+                    "is_folder": True,
+                    "params": {
+                        "index_id": idx_id,
+                        "item_type": media_type,
+                        "is_random": "true" if is_random else "false",
+                        "no_cache": "true" if (is_random or has_next_ep) else "false",
+                    },
+                })
+        except Exception as exc:
+            log(f"[ClientProfiles] Error loading internal indexes for menu catalog: {exc}", level=LOGERROR)
+
+        external_indexes = []
+        try:
+            with app.state.db_manager.connection(app.state.ext_indexes_db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute("SELECT id, media_type, parameters FROM external_indexes ORDER BY id").fetchall()
+                for row in rows:
+                    row_id = row["id"] or "Unnamed Index"
+                    raw_media = (row["media_type"] or "movie").lower()
+                    media_type = "tvshow" if raw_media in ("tv", "tvshow", "show") else "movie"
+                    raw_params = row["parameters"]
+                    if isinstance(raw_params, (dict, list)):
+                        param_str = json.dumps(raw_params)
+                    else:
+                        param_str = str(raw_params or "")
+                    is_random = "[random]" in param_str
+                    external_indexes.append({
+                        "name": row_id,
+                        "subtitle": f"External / Discover Index • {media_type}",
+                        "kind": "external",
+                        "media_type": media_type,
+                        "mode": "indexer.external_discover",
+                        "icon": "discover",
+                        "is_folder": True,
+                        "params": {
+                            "media_type": media_type,
+                            "name": row_id,
+                            "is_random": "true" if is_random else "false",
+                        },
+                    })
+        except Exception as exc:
+            log(f"[ClientProfiles] Error loading external indexes for menu catalog: {exc}", level=LOGERROR)
+
+        tag_items = []
+        try:
+            for tag in get_all_tags_with_counts(app.state.tags_db_path) or []:
+                tag_name = tag.get("tag_name") or ""
+                if not tag_name:
+                    continue
+                movies = int(tag.get("movie_count") or 0)
+                shows = int(tag.get("show_count") or 0)
+                tag_items.append({
+                    "name": tag_name.capitalize(),
+                    "subtitle": f"{movies} Movie{'s' if movies != 1 else ''}, {shows} Show{'s' if shows != 1 else ''}",
+                    "mode": "tags.list",
+                    "icon": "lists",
+                    "is_folder": True,
+                    "params": {"tag_name": tag_name},
+                })
+        except Exception as exc:
+            log(f"[ClientProfiles] Error loading tags for menu catalog: {exc}", level=LOGERROR)
+
+        return {
+            "builtin": BUILTIN_MENU_ITEMS,
+            "lists": list_items,
+            "internal_indexes": internal_indexes,
+            "external_indexes": external_indexes,
+            "tags": tag_items,
+            "icons": MENU_ICON_OPTIONS,
+            "default_menu": default_main_menu(),
+        }
+
+    @app.get("/api/client_profiles/menu_catalog")
+    async def api_client_profiles_menu_catalog():
+        catalog = await asyncio.to_thread(_build_profile_menu_catalog)
+        return JSONResponse(status_code=200, content={"success": True, "catalog": catalog})
+
+    @app.get("/api/client_profiles")
+    async def api_client_profiles_list():
+        from resources.lib.client_profiles import list_profiles
+        profiles = await asyncio.to_thread(list_profiles, app.state.config_db_path)
+        return JSONResponse(status_code=200, content={"success": True, "profiles": profiles})
+
+    @app.get("/api/client_profiles/{profile_name}")
+    async def api_client_profiles_get(profile_name: str, request: Request):
+        from resources.lib.client_profiles import get_profile
+        profile = await asyncio.to_thread(get_profile, app.state.config_db_path, profile_name)
+        if not profile:
+            return JSONResponse(status_code=404, content={"success": False, "error": "Profile not found"})
+
+        query = parse_qs_fastapi(request)
+        raw_since = query.get("since_rev", [None])[0]
+        if raw_since is not None:
+            try:
+                since_rev = int(raw_since)
+                if int(profile["revision"]) <= since_rev:
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "success": True,
+                            "changed": False,
+                            "name": profile["name"],
+                            "revision": profile["revision"],
+                        },
+                    )
+            except (TypeError, ValueError):
+                pass
+        return JSONResponse(status_code=200, content={"success": True, "changed": True, "profile": profile})
+
+    @app.post("/api/client_profiles")
+    async def api_client_profiles_create(request: Request):
+        from resources.lib.client_profiles import get_profile, save_profile
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"success": False, "error": "Invalid JSON body"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"success": False, "error": "Invalid payload"})
+
+        name = body.get("name")
+        clone_from = body.get("clone_from")
+        settings = body.get("settings")
+        description = body.get("description")
+        manage_menus = body.get("manage_menus")
+        menu_items = body.get("menu_items")
+
+        existing = await asyncio.to_thread(get_profile, app.state.config_db_path, name or "")
+        if existing:
+            return JSONResponse(status_code=409, content={"success": False, "error": f"Profile '{existing['name']}' already exists"})
+
+        if clone_from:
+            src = await asyncio.to_thread(get_profile, app.state.config_db_path, clone_from)
+            if not src:
+                return JSONResponse(status_code=404, content={"success": False, "error": f"Source profile '{clone_from}' not found"})
+            if settings is None:
+                settings = src.get("settings")
+            if manage_menus is None:
+                manage_menus = src.get("manage_menus")
+            if menu_items is None:
+                menu_items = src.get("menu_items")
+
+        try:
+            saved = await asyncio.to_thread(
+                save_profile,
+                app.state.config_db_path,
+                name,
+                settings=settings,
+                description=description,
+                manage_menus=manage_menus,
+                menu_items=menu_items,
+            )
+            return JSONResponse(status_code=200, content={"success": True, "profile": saved})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"success": False, "error": str(exc)})
+        except Exception as exc:
+            log(f"[ClientProfiles] Create failed: {exc}", level=LOGERROR)
+            return JSONResponse(status_code=500, content={"success": False, "error": str(exc)})
+
+    @app.put("/api/client_profiles/{profile_name}")
+    async def api_client_profiles_update(profile_name: str, request: Request):
+        from resources.lib.client_profiles import get_profile, save_profile
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"success": False, "error": "Invalid JSON body"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"success": False, "error": "Invalid payload"})
+
+        new_name = (body.get("new_name") or "").strip()
+        target_name = new_name or profile_name
+        rename_from = profile_name if (new_name and new_name.lower() != profile_name.lower()) else None
+        if rename_from is None:
+            existing = await asyncio.to_thread(get_profile, app.state.config_db_path, profile_name)
+            if not existing and not body.get("create_if_missing"):
+                return JSONResponse(status_code=404, content={"success": False, "error": "Profile not found"})
+
+        try:
+            saved = await asyncio.to_thread(
+                save_profile,
+                app.state.config_db_path,
+                target_name,
+                settings=body.get("settings"),
+                description=body.get("description"),
+                rename_from=rename_from,
+                manage_menus=body.get("manage_menus"),
+                menu_items=body.get("menu_items"),
+            )
+            return JSONResponse(status_code=200, content={"success": True, "profile": saved})
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"success": False, "error": str(exc)})
+        except FileExistsError as exc:
+            return JSONResponse(status_code=409, content={"success": False, "error": str(exc)})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"success": False, "error": str(exc)})
+        except Exception as exc:
+            log(f"[ClientProfiles] Update failed: {exc}", level=LOGERROR)
+            return JSONResponse(status_code=500, content={"success": False, "error": str(exc)})
+
+    @app.delete("/api/client_profiles/{profile_name}")
+    async def api_client_profiles_delete(profile_name: str):
+        from resources.lib.client_profiles import delete_profile
+        deleted = await asyncio.to_thread(delete_profile, app.state.config_db_path, profile_name)
+        if not deleted:
+            return JSONResponse(status_code=404, content={"success": False, "error": "Profile not found"})
+        return JSONResponse(status_code=200, content={"success": True})
+
     # Serve static UI files at /web
     # The directory needs to exist to mount properly
     ui_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "web_ui")
