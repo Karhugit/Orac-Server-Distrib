@@ -6,10 +6,16 @@ from concurrent.futures import ThreadPoolExecutor
 from resources.scrapers.mediafusion import MediaFusionService
 from resources.scrapers.torrentio import TorrentioService
 from resources.scrapers.piratebay import PirateBayService
+from resources.scrapers.rutor import RutorService
+from resources.scrapers.torrentgalaxy import TorrentGalaxyService
+from resources.scrapers.therarbg import TheRARBGService
+from resources.scrapers.torlock import TorLockService
+from resources.scrapers.torrentfunk import TorrentFunkService
+from resources.scrapers.torrentsdb import TorrentsDBService
 from resources.scrapers.comet import CometService
 from resources.scrapers.kickass import KickassService
+from resources.scrapers.knaben import KnabenService
 from resources.scrapers.torz import TorzService
-from resources.scrapers.torrentdownload import TorrentDownloadService
 from resources.scrapers.zilean import ZileanService
 from resources.scrapers.prowlarr import ProwlarrService
 from resources.scrapers.tbtorznab import TBTorZnabService
@@ -35,10 +41,16 @@ class ScraperManager:
         self.scrapers['mediafusion'] = MediaFusionService()
         self.scrapers['torrentio'] = TorrentioService()
         self.scrapers['piratebay'] = PirateBayService()
+        self.scrapers['rutor'] = RutorService()
+        self.scrapers['torrentgalaxy'] = TorrentGalaxyService()
+        self.scrapers['therarbg'] = TheRARBGService()
+        self.scrapers['torlock'] = TorLockService()
+        self.scrapers['torrentfunk'] = TorrentFunkService()
+        self.scrapers['torrentsdb'] = TorrentsDBService()
         self.scrapers['comet'] = CometService()
         self.scrapers['kickass'] = KickassService()
+        self.scrapers['knaben'] = KnabenService()
         self.scrapers['torz'] = TorzService()
-        self.scrapers['torrentdownload'] = TorrentDownloadService()
         self.scrapers['zilean'] = ZileanService()
         self.scrapers['prowlarr'] = ProwlarrService()
         self.scrapers['tbtorznab'] = TBTorZnabService()
@@ -120,7 +132,7 @@ class ScraperManager:
         def _run_single():
             res = _run_single_with_data(data) or []
             # For text-query scrapers, if anime Romaji title & absolute episode are present, also query Romaji + absolute_episode
-            text_scrapers = {'prowlarr', 'piratebay', 'kickass', 'torrentdownload', 'uindex', 'tbtorznab'}
+            text_scrapers = {'prowlarr', 'piratebay', 'rutor', 'knaben', 'torlock', 'torrentfunk', 'torrentgalaxy', 'therarbg', 'kickass', 'uindex', 'tbtorznab'}
             if provider in text_scrapers and data.get('is_anime') and data.get('romaji_title'):
                 try:
                     anime_data = dict(data)

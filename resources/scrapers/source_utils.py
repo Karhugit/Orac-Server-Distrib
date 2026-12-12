@@ -335,21 +335,38 @@ def remove_lang(release_info, check_foreign_audio):
 def remove_undesirables(release_info, undesirables):
 	if any(value in release_info for value in undesirables): return True
 
+def _clean_pack_title(text, year):
+	cleaned = text.replace('!', '').replace('(', '').replace(')', '').replace('&', 'and')
+	return cleaned.replace(year, '') if year else cleaned
+
+
+def _parse_total_seasons(total_seasons, season):
+	for candidate in (total_seasons, season):
+		try:
+			val = int(candidate)
+			if val >= 1:
+				return val
+		except (TypeError, ValueError):
+			continue
+	return 1
+
+
 def filter_season_pack(show_title, aliases, year, season, release_title):
+	year = str(year or '').strip()
+	season = str(season or '').strip()
 	aliases = aliases_to_array(aliases)
 	title_list = []
 	title_list_append = title_list.append
 	if aliases:
 		for item in aliases:
 			try:
-				alias = item.replace('!', '').replace('(', '').replace(')', '').replace('&', 'and').replace(year, '')
+				alias = _clean_pack_title(item, year)
 				if alias in title_list: continue
 				title_list_append(alias)
 			except:
 				log('Error occurred while processing aliases', LOGWARNING)
 	try:
-		# show_title = show_title.replace('!', '').replace('(', '').replace(')', '').replace('&', 'and')
-		show_title = show_title.replace('!', '').replace('(', '').replace(')', '').replace('&', 'and').replace(year, '') # year only in meta title if an addon custom query added it
+		show_title = _clean_pack_title(show_title, year) # year only in meta title if an addon custom query added it
 		if show_title not in title_list: title_list_append(show_title)
 
 		season_fill = season.zfill(2)
@@ -360,7 +377,7 @@ def filter_season_pack(show_title, aliases, year, season, release_title):
 		season_full_check_ns = '.season%s.' % season
 		season_full_fill_check = '.season.%s.' % season_fill
 		season_full_fill_check_ns = '.season%s.' % season_fill
-		split_list = (season_check, season_fill_check, season_fill_checke, '.' + season + '.season', 'total.season', 'season', 'the.complete', 'complete', year)
+		split_list = tuple(x for x in (season_check, season_fill_check, season_fill_checke, '.' + season + '.season', 'total.season', 'season', 'the.complete', 'complete', year) if x)
 		string_list = (season_check, season_fill_check, season_fill_checke, season_full_check, season_full_check_ns, season_full_fill_check, season_full_fill_check_ns)
 
 		release_title = release_title_format(release_title)
@@ -411,28 +428,30 @@ def filter_season_pack(show_title, aliases, year, season, release_title):
 				if bool(re.search(item, release_title)): return False, 0, 0
 			return True, 0, 0
 		return False, 0, 0
-	except:
-		log('Error occurred while filtering season pack', LOGWARNING)
-		return True
+	except Exception as e:
+		log(f'Error occurred while filtering season pack: {e}', LOGWARNING)
+		return False, 0, 0
 
 def filter_show_pack(show_title, aliases, imdb, year, season, release_title, total_seasons):
+	year = str(year or '').strip()
+	season_str = str(season or '').strip()
+	total_seasons_int = _parse_total_seasons(total_seasons, season_str)
 	aliases = aliases_to_array(aliases)
 	title_list = []
 	title_list_append = title_list.append
 	if aliases:
 		for item in aliases:
 			try:
-				alias = item.replace('!', '').replace('(', '').replace(')', '').replace('&', 'and').replace(year, '')
+				alias = _clean_pack_title(item, year)
 				if alias in title_list: continue
 				title_list_append(alias)
 			except:
 				log('Error occurred while processing aliases', LOGWARNING)
 	try:
-		# show_title = show_title.replace('!', '').replace('(', '').replace(')', '').replace('&', 'and')
-		show_title = show_title.replace('!', '').replace('(', '').replace(')', '').replace('&', 'and').replace(year, '') # year only in meta title if an addon custom query added it
+		show_title = _clean_pack_title(show_title, year) # year only in meta title if an addon custom query added it
 		if show_title not in title_list: title_list_append(show_title)
 
-		split_list = ('.all.seasons', 'seasons', 'season', 'the.complete', 'complete', 'all.torrent', 'total.series', 'tv.series', 'series', 'edited', 's1', 's01', year)#s1 or s01 used so show pack only kept that begin with 1
+		split_list = tuple(x for x in ('.all.seasons', 'seasons', 'season', 'the.complete', 'complete', 'all.torrent', 'total.series', 'tv.series', 'series', 'edited', 's1', 's01', year) if x) # s1 or s01 used so show pack only kept that begin with 1
 		release_title = release_title_format(release_title)
 		t = release_title.replace('-', '.')
 		for i in split_list: t = t.split(i)[0]
@@ -492,7 +511,7 @@ def filter_show_pack(show_title, aliases, imdb, year, season, release_title, tot
 		dot_season_ranges = []
 		all_seasons = '1'
 		season_count = 2
-		while season_count <= int(total_seasons):
+		while season_count <= total_seasons_int:
 			dot_season_ranges.append(all_seasons + '.and.%s' % str(season_count))
 			all_seasons += '.%s' % str(season_count)
 			dot_season_ranges.append(all_seasons)
@@ -508,7 +527,7 @@ def filter_show_pack(show_title, aliases, imdb, year, season, release_title, tot
 		to_season_ranges = []
 		start_season = '1'
 		season_count = 2
-		while season_count <= int(total_seasons):
+		while season_count <= total_seasons_int:
 			to_season_ranges.append(start_season + '.to.%s' % str(season_count))
 			season_count += 1
 		if any(i in dot_release_title for i in to_season_ranges):
@@ -543,7 +562,7 @@ def filter_show_pack(show_title, aliases, imdb, year, season, release_title, tot
 		to_season_ranges = []
 		start_season = '01'
 		season_count = 2
-		while season_count <= int(total_seasons):
+		while season_count <= total_seasons_int:
 			to_season_ranges.append(start_season + '.to.%s' % '0' + str(season_count) if int(season_count) < 10 else start_season + '.to.%s' % str(season_count))
 			season_count += 1
 		if any(i in dot_release_title for i in to_season_ranges):
@@ -578,7 +597,7 @@ def filter_show_pack(show_title, aliases, imdb, year, season, release_title, tot
 		to_season_ranges = []
 		start_season = 's1'
 		season_count = 2
-		while season_count <= int(total_seasons):
+		while season_count <= total_seasons_int:
 			to_season_ranges.append(start_season + '.to.s%s' % str(season_count))
 			season_count += 1
 		if any(i in dot_release_title for i in to_season_ranges):
@@ -613,7 +632,7 @@ def filter_show_pack(show_title, aliases, imdb, year, season, release_title, tot
 		to_season_ranges = []
 		start_season = 's01'
 		season_count = 2
-		while season_count <= int(total_seasons):
+		while season_count <= total_seasons_int:
 			to_season_ranges.append(start_season + '.to.s%s' % '0' + str(season_count) if int(season_count) < 10 else start_season + '.to.s%s' % str(season_count))
 			season_count += 1
 		if any(i in dot_release_title for i in to_season_ranges):
@@ -649,10 +668,10 @@ def filter_show_pack(show_title, aliases, imdb, year, season, release_title, tot
 			last_season = int(keys[0].split('.s')[1])
 			return True, last_season
 
-		return True, total_seasons
-	except:
-		log('Error occurred while filtering show pack', LOGWARNING)
-		# return True, total_seasons
+		return True, total_seasons_int
+	except Exception as e:
+		log(f'Error occurred while filtering show pack: {e}', LOGWARNING)
+		return False, 0
 
 def info_from_name(release_title, title, year, hdlr=None, episode_title=None, season=None, pack=None):
 	try:

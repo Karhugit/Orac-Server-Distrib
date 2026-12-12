@@ -4,6 +4,17 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.8] - 2026-12-12
+
+### Added
+- **7 New Torrent Scrapers Ported from POV (`torrentgalaxy.py`, `torrentsdb.py`, `therarbg.py`, `rutor.py`, `knaben.py`, `torlock.py`, `torrentfunk.py`, `scraper_manager.py`)** — Added TorrentGalaxy, TorrentsDB (with in-flight/TTL URL coalescing across single, season-pack, and show-pack passes), TheRARBG, Rutor, Knaben, TorLock (Torznab XML), and TorrentFunk scrapers supporting movies, episodes, and season/show packs.
+
+### Fixed
+- **Show & Season Pack Filter Crash Guards (`resources/scrapers/source_utils.py`, `resources/scrapers/modules/source_utils.py`)** — Safely handled missing/empty `total_seasons` and `year` values in `filter_show_pack()` and `filter_season_pack()` and returned valid fallback tuples (`(False, 0)` / `(False, 0, 0)`) from exception handlers to prevent cascading `PIRATEBAY - Exception:` unpacking crashes.
+
+### Removed
+- **Retired `torrentdownload` Scraper (`torrentdownload.py`, `scraper_manager.py`)** — Removed the broken Cloudflare-blocked `torrentdownload` scraper and unregistered it from `ScraperManager` (auto-pruned from `scrapers.db` on startup).
+
 ## [1.6.7] - 2026-12-11
 
 ### Added
