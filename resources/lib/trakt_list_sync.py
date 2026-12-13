@@ -7,6 +7,7 @@ from datetime import datetime
 from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGWARNING
 from resources.lib.db_utils import add_tvshow, insert_tv_season
 from resources.lib.db_init import ensure_lists_media_type_column
+from resources.lib.tmdb_handler import parse_release_date_int
 import json
 #from resources.lib.tmdb_utils import update_show_images
 import sqlite3
@@ -442,7 +443,7 @@ def add_movie(movies_static_cursor, movies_dynamic_cursor, movie, media_id, tmdb
             
         tagline = movie.get("tagline", "")
         overview = movie.get("overview", "")
-        released = movie.get("released", "")
+        released = parse_release_date_int(movie.get("released"), fallback_year=year)
         runtime = movie.get("runtime", 0)
         country = movie.get("country", "")
         rating = movie.get("rating", None)
@@ -453,7 +454,7 @@ def add_movie(movies_static_cursor, movies_dynamic_cursor, movie, media_id, tmdb
 
         # Insert movie into static database
         # Uses tmdb_id as Primary Key.
-        # ON CONFLICT: backfill trakt_id/imdb_id if the row was previously inserted without them
+        # ON CONFLICT: backfill trakt_id/imdb_id/released if the row was previously inserted without them
         # (e.g. by an external index which only has a TMDB ID).
         movies_static_cursor.execute("""
             INSERT INTO movies (tmdb_id, trakt_id, title, year, imdb_id, tagline, overview, released, runtime, country,
@@ -461,7 +462,8 @@ def add_movie(movies_static_cursor, movies_dynamic_cursor, movie, media_id, tmdb
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(tmdb_id) DO UPDATE SET
                 trakt_id = COALESCE(trakt_id, excluded.trakt_id),
-                imdb_id  = COALESCE(imdb_id,  excluded.imdb_id)
+                imdb_id  = COALESCE(imdb_id,  excluded.imdb_id),
+                released = CASE WHEN released IS NULL OR released = 0 THEN excluded.released ELSE released END
         """, (tmdb_id, movie_id, title, year, imdb_id, tagline, overview, released, runtime, country,
               rating, language, certification, original_title))
 

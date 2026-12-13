@@ -6,6 +6,33 @@ from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGWARNING
 import json
 
 
+def parse_release_date_int(raw_date, fallback_year=None):
+    """Converts a release date string/int (e.g. '2026-04-15') into a YYYYMMDD int, or 0."""
+    if raw_date is not None:
+        raw_str = str(raw_date).strip()
+        if raw_str:
+            date_part = raw_str[:10]
+            digits = "".join(ch for ch in date_part if ch.isdigit())
+            if len(digits) >= 8:
+                val = int(digits[:8])
+                yr = val // 10000
+                if 1800 <= yr <= 2100:
+                    return val
+            elif len(digits) == 4:
+                yr = int(digits)
+                if 1800 <= yr <= 2100:
+                    return yr * 10000 + 101
+
+    if fallback_year is not None:
+        try:
+            yr = int(fallback_year)
+            if 1800 <= yr <= 2100:
+                return yr * 10000 + 101
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
 class TMDbAPI:
     TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p" # Make this a class constant
 
@@ -271,7 +298,7 @@ class TMDbAPI:
                 "runtime": data.get("runtime", 0),
                 "country": data.get("origin_country", [""])[0] if data.get("origin_country") else "",
                 # DB schema specifies released as INTEGER (YYYYMMDD)
-                # Ensure release_date string is converted to YYYYMMDD integer if possible or 0
+                "released": release_date,
                 "original_title": data.get("original_title", ""),
                 "certification": certification,
                 "title": data.get("title", ""),
@@ -322,12 +349,7 @@ class TMDbAPI:
         images = details.get("images", {})
         
         # Parse 'released' to int if it's a date string
-        released_val = 0
-        r_str = str(details.get("released", ""))
-        if len(r_str) >= 8 and r_str.isdigit():
-             released_val = int(r_str[:8])
-        elif len(r_str) == 4 and r_str.isdigit():
-             released_val = int(r_str) * 10000 + 101 # YYYY0101
+        released_val = parse_release_date_int(details.get("released"), fallback_year=details.get("year"))
         
         static_db_cursor.execute("""
             UPDATE movies
@@ -377,6 +399,55 @@ class TMDbAPI:
 
         static_db_cursor.connection.commit()
         return True
+
+    def backfill_missing_movie_release_dates(self, movies_static_db_path):
+        """Backfills missing/text movies.released YYYYMMDD values from TMDb once at startup."""
+        if not movies_static_db_path:
+            return 0
+        from resources.lib.db_utils import db_connect
+
+        updated = 0
+        try:
+            with db_connect(movies_static_db_path) as conn:
+                cur = conn.cursor()
+                text_rows = cur.execute(
+                    "SELECT tmdb_id, released, year FROM movies WHERE typeof(released) = 'text'"
+                ).fetchall()
+                for tmdb_id, raw_rel, yr in text_rows:
+                    parsed = parse_release_date_int(raw_rel, fallback_year=yr)
+                    if parsed > 0:
+                        cur.execute("UPDATE movies SET released = ? WHERE tmdb_id = ?", (parsed, tmdb_id))
+                        updated += 1
+                if text_rows:
+                    conn.commit()
+
+                missing_rows = cur.execute(
+                    "SELECT tmdb_id, year FROM movies WHERE released IS NULL OR released = 0"
+                ).fetchall()
+
+            if not missing_rows:
+                return updated
+
+            total = len(missing_rows)
+            pending_updates = []
+            for idx, (tmdb_id, yr) in enumerate(missing_rows, 1):
+                data = self._get(f"/movie/{tmdb_id}")
+                val = parse_release_date_int((data or {}).get("release_date"), fallback_year=yr)
+                if val > 0:
+                    pending_updates.append((val, tmdb_id))
+                if len(pending_updates) >= 20 or idx == total:
+                    if pending_updates:
+                        with db_connect(movies_static_db_path) as conn:
+                            conn.executemany("UPDATE movies SET released = ? WHERE tmdb_id = ?", pending_updates)
+                            conn.commit()
+                        updated += len(pending_updates)
+                        pending_updates.clear()
+
+            log(f"[TMDbAPI] Backfilled release dates for {updated}/{total} movies.", level=LOGINFO)
+            return updated
+        except Exception as exc:
+            log(f"[TMDbAPI] Error backfilling movie release dates: {exc}", level=LOGERROR)
+            return updated
 
 
     def get_full_show_details(self, tmdb_id):

@@ -4,6 +4,11 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.9] - 2026-12-14
+
+### Fixed
+- **Movie Release Date Storage & Automatic Backfill (`tmdb_handler.py`, `trakt_list_sync.py`, `http_server.py`)** — Added `parse_release_date_int()` (`YYYY-MM-DD` → `YYYYMMDD` integer) and populated `"released"` in `get_movie_details_from_tmdb()`, fixed `update_movie_static_data_from_tmdb()` and `trakt_list_sync.add_movie()` so movie release dates are stored as valid `YYYYMMDD` integers instead of `0`, and added a background startup backfill (`backfill_missing_movie_release_dates()`) to repair existing movies in `movies_static_cache.db`.
+
 ## [1.6.8] - 2026-12-12
 
 ### Added

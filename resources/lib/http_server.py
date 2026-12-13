@@ -246,6 +246,14 @@ def app_factory(
             name="PosterCleanup"
         ).start()
 
+        if getattr(application.state, "tmdb_handler", None):
+            _threading.Thread(
+                target=application.state.tmdb_handler.backfill_missing_movie_release_dates,
+                args=(application.state.movies_static_db_path,),
+                daemon=True,
+                name="MovieReleaseDateBackfill",
+            ).start()
+
         # Local media library watcher and auto-sync worker
         try:
             from resources.lib.local_library_watcher import LocalLibraryWatcher
