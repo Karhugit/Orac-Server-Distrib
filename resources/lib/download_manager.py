@@ -17,6 +17,7 @@ from resources.lib.debrid_resolver import (
     VIDEO_EXTENSIONS,
 )
 from resources.lib.media_inspector import inspect_media_file
+from resources.lib.local_folders_handler import is_path_on_platter_slot
 
 
 INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -472,6 +473,14 @@ class DownloadManager:
     # ------------------------------------------------------------------
     # NEXT EPISODES AUTO-PREFETCH HELPERS
     # ------------------------------------------------------------------
+    def _local_path_present(self, path: Optional[str]) -> tuple:
+        """Returns (present_or_trusted, is_platter) without waking platter drives."""
+        if not path:
+            return False, False
+        if is_path_on_platter_slot(path, self.config_db_path):
+            return True, True
+        return os.path.isfile(path), False
+
     def has_active_or_completed_episode(self, tmdb_id: int, season: int, episode: int) -> bool:
         """Returns True if the episode is queued/active/paused or already exists on disk as completed."""
         with db_connect(self.config_db_path) as conn:
@@ -486,7 +495,8 @@ class DownloadManager:
             for status, dest_path in rows:
                 if status != "completed":
                     return True
-                if dest_path and os.path.isfile(dest_path):
+                present, _ = self._local_path_present(dest_path)
+                if present:
                     return True
             try:
                 lib_rows = conn.execute(
@@ -497,14 +507,15 @@ class DownloadManager:
                     (int(tmdb_id), int(season), int(episode)),
                 ).fetchall()
                 for (lib_path,) in lib_rows:
-                    if lib_path and os.path.isfile(lib_path):
+                    present, _ = self._local_path_present(lib_path)
+                    if present:
                         return True
             except Exception:
                 pass
         return False
 
     def get_completed_local_episode(self, tmdb_id: int, season: int, episode: int) -> Optional[Dict[str, Any]]:
-        """Returns local file + stream metadata for a completed downloaded episode if the file exists on disk."""
+        """Returns local file + stream metadata for a completed downloaded episode."""
         from urllib.parse import quote
         with db_connect(self.config_db_path) as conn:
             conn.row_factory = lambda c, r: {col[0]: r[i] for i, col in enumerate(c.description)}
@@ -520,11 +531,15 @@ class DownloadManager:
             ).fetchall()
             for row in rows:
                 dest_path = row.get("dest_path")
-                if dest_path and os.path.isfile(dest_path):
-                    try:
-                        file_size = os.path.getsize(dest_path)
-                    except OSError:
+                present, is_platter = self._local_path_present(dest_path)
+                if present:
+                    if is_platter:
                         file_size = row.get("total_bytes") or 0
+                    else:
+                        try:
+                            file_size = os.path.getsize(dest_path)
+                        except OSError:
+                            file_size = row.get("total_bytes") or 0
                     norm_path = os.path.normpath(dest_path)
                     return {
                         "found": True,
@@ -538,6 +553,7 @@ class DownloadManager:
                         "provider": row.get("provider") or "Local Download",
                         "file_path": norm_path,
                         "file_size": file_size,
+                        "is_platter": is_platter,
                         "auto_prefetch": bool(row.get("auto_prefetch")),
                         "stream_url": f"/api/local_folders/stream?file={quote(norm_path, safe='')}",
                     }
@@ -553,11 +569,15 @@ class DownloadManager:
                 ).fetchall()
                 for row in lib_rows:
                     lib_path = row.get("path")
-                    if lib_path and os.path.isfile(lib_path):
-                        try:
-                            file_size = os.path.getsize(lib_path)
-                        except OSError:
+                    present, is_platter = self._local_path_present(lib_path)
+                    if present:
+                        if is_platter:
                             file_size = row.get("file_size") or 0
+                        else:
+                            try:
+                                file_size = os.path.getsize(lib_path)
+                            except OSError:
+                                file_size = row.get("file_size") or 0
                         norm_path = os.path.normpath(lib_path)
                         return {
                             "found": True,
@@ -571,6 +591,7 @@ class DownloadManager:
                             "provider": "Orac Local",
                             "file_path": norm_path,
                             "file_size": file_size,
+                            "is_platter": is_platter,
                             "auto_prefetch": False,
                             "stream_url": f"/api/local_folders/stream?file={quote(norm_path, safe='')}",
                         }
@@ -590,7 +611,8 @@ class DownloadManager:
                 """
             ).fetchall()
             for tmdb_id, season, episode, dest_path in rows:
-                if dest_path and os.path.isfile(dest_path):
+                present, _ = self._local_path_present(dest_path)
+                if present:
                     try:
                         keys.add((int(tmdb_id), int(season), int(episode)))
                     except (ValueError, TypeError):
@@ -604,7 +626,8 @@ class DownloadManager:
                     """
                 ).fetchall()
                 for tmdb_id, season, episode, lib_path in lib_rows:
-                    if lib_path and os.path.isfile(lib_path):
+                    present, _ = self._local_path_present(lib_path)
+                    if present:
                         try:
                             keys.add((int(tmdb_id), int(season), int(episode)))
                         except (ValueError, TypeError):
@@ -627,8 +650,10 @@ class DownloadManager:
         for status, dest_path in rows:
             if status != "completed":
                 count += 1
-            elif dest_path and os.path.isfile(dest_path):
-                count += 1
+            else:
+                present, _ = self._local_path_present(dest_path)
+                if present:
+                    count += 1
         return count
 
     def get_prefetch_storage_bytes(self) -> int:
@@ -1061,7 +1086,10 @@ class DownloadManager:
                 )
                 conn.commit()
             log(f"[DownloadManager] Auto-indexed {dest_path} into local_media_library.", level=LOGINFO)
-            if self.local_library_watcher and hasattr(self.local_library_watcher, "trigger_scan"):
-                self.local_library_watcher.trigger_scan()
+            if self.local_library_watcher:
+                if hasattr(self.local_library_watcher, "sync_local_lists_only"):
+                    self.local_library_watcher.sync_local_lists_only()
+                elif hasattr(self.local_library_watcher, "trigger_scan"):
+                    self.local_library_watcher.trigger_scan()
         except Exception as e:
             log(f"[DownloadManager] Auto-index warning for {dest_path}: {e}", level=LOGWARNING)

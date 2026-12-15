@@ -9,7 +9,11 @@ from typing import Optional, Dict, Any, List, Tuple
 from resources.lib.log_utils import log, LOGINFO, LOGERROR, LOGWARNING, LOGDEBUG
 from resources.lib.db_utils import db_connect, add_tvshow
 from resources.lib.config_handler import get_config_value, update_config_values
-from resources.lib.local_folders_handler import SUPPORTED_VIDEO_EXTENSIONS
+from resources.lib.local_folders_handler import (
+    SUPPORTED_VIDEO_EXTENSIONS,
+    get_local_folders_config,
+    get_slot_scan_interval_seconds,
+)
 from resources.lib.media_inspector import inspect_media_file
 
 
@@ -164,41 +168,74 @@ class LocalLibraryWatcher:
             self._thread.join(timeout=3.0)
             log("[LocalWatcher] Local library watcher background service stopped.", level=LOGINFO)
 
-    def trigger_scan(self, synchronous: bool = False) -> Dict[str, Any]:
+    def trigger_scan(
+        self,
+        synchronous: bool = False,
+        slots: Optional[List[str]] = None,
+        manual: bool = True,
+    ) -> Dict[str, Any]:
         """Triggers an immediate scan either synchronously or in background."""
         if synchronous:
-            return self.run_scan()
+            return self.run_scan(slots=slots, manual=manual)
         else:
-            threading.Thread(target=self.run_scan, name="LocalLibraryScanTrigger", daemon=True).start()
+            threading.Thread(
+                target=self.run_scan,
+                kwargs={"slots": slots, "manual": manual},
+                name="LocalLibraryScanTrigger",
+                daemon=True,
+            ).start()
             return {"status": "started", "message": "Local library scan triggered in background"}
 
+    def sync_local_lists_only(self):
+        """Refreshes 'Orac Local' lists in lists_cache.db from local_media_library without waking disks."""
+        threading.Thread(
+            target=self._sync_local_lists,
+            kwargs={"force": True},
+            name="LocalListsSyncOnly",
+            daemon=True,
+        ).start()
+
     def _run_loop(self):
-        """Background daemon loop."""
-        # Initial boot delay to allow server and TMDb handler initialization
+        """Background daemon loop checking per-slot scan schedules every 60s."""
         time.sleep(10)
         while not self._stop_event.is_set():
             try:
-                self.run_scan()
+                now = time.time()
+                folders_cfg = get_local_folders_config(self.config_db_path)
+                due_slots: List[str] = []
+                for slot in ("1", "2", "3", "4", "5"):
+                    cfg = folders_cfg.get(slot, {})
+                    m_dir = (cfg.get("movies_directory") or "none").strip().lower()
+                    tv_dir = (cfg.get("tv_shows_directory") or "none").strip().lower()
+                    if m_dir in ("none", "empty_setting", "") and tv_dir in ("none", "empty_setting", ""):
+                        continue
+                    interval = get_slot_scan_interval_seconds(cfg, default_standard_interval=self.scan_interval)
+                    if interval is None:
+                        continue
+                    if (now - float(cfg.get("last_scan_ts") or 0.0)) >= interval:
+                        due_slots.append(slot)
+                if due_slots:
+                    self.run_scan(slots=due_slots, manual=False)
             except Exception as e:
                 log(f"[LocalWatcher] Error during library scan loop: {e}", level=LOGERROR)
 
-            # Sleep in 1-second intervals for responsive shutdown
             slept = 0
-            while slept < self.scan_interval and not self._stop_event.is_set():
+            while slept < 60 and not self._stop_event.is_set():
                 time.sleep(1)
                 slept += 1
 
-    def run_scan(self) -> Dict[str, Any]:
+    def run_scan(self, slots: Optional[List[str]] = None, manual: bool = True) -> Dict[str, Any]:
         """
         Executes a scan over configured local movie and TV directories.
-        Performs fast mtime/size diffing and synchronizes database caches.
+        Performs fast mtime/size diffing, updates per-slot scan timestamps, and
+        only prunes missing rows for slots/targets that were actually reachable.
         """
         if not self._scan_lock.acquire(blocking=False):
             log("[LocalWatcher] Scan already in progress, skipping trigger.", level=LOGDEBUG)
             return {"status": "in_progress", "message": "Scan already in progress"}
 
         start_time = time.time()
-        log("[LocalWatcher] Starting local library scan...", level=LOGINFO)
+        log(f"[LocalWatcher] Starting local library scan (slots={slots}, manual={manual})...", level=LOGINFO)
 
         stats = {
             "movies_scanned": 0,
@@ -214,32 +251,64 @@ class LocalLibraryWatcher:
         }
 
         try:
-            # 1. Load existing database state: {path: (mtime, file_size, tmdb_id, media_type)}
+            # 1. Load existing database state: {path: (mtime, file_size, tmdb_id, media_type, folder_slot)}
             with db_connect(self.config_db_path) as conn:
                 cursor = conn.cursor()
-                cursor.execute("SELECT path, mtime, file_size, tmdb_id, media_type FROM local_media_library")
-                db_files = {row[0]: (row[1], row[2], row[3], row[4]) for row in cursor.fetchall()}
+                cursor.execute("SELECT path, mtime, file_size, tmdb_id, media_type, folder_slot FROM local_media_library")
+                db_files = {row[0]: (row[1], row[2], row[3], row[4], row[5]) for row in cursor.fetchall()}
 
             seen_paths = set()
             changed_movies = False
             changed_shows = False
 
-            # 2. Collect scan targets from config slots 1..5
+            # 2. Collect scan targets for requested slots
+            folders_cfg = get_local_folders_config(self.config_db_path)
+            if slots:
+                normalized_slots = [
+                    str(s).lower().replace("folder", "").strip()
+                    for s in slots
+                    if str(s).lower().replace("folder", "").strip() in ("1", "2", "3", "4", "5")
+                ]
+            else:
+                normalized_slots = ["1", "2", "3", "4", "5"]
+
+            if not manual:
+                normalized_slots = [
+                    s for s in normalized_slots
+                    if folders_cfg.get(s, {}).get("scan_mode") != "manual"
+                ]
+
             targets_movies: List[Tuple[str, str]] = []
             targets_shows: List[Tuple[str, str]] = []
 
-            for slot in range(1, 6):
-                s = str(slot)
-                m_dir = get_config_value(f"local_folder.{s}.movies_directory", self.config_db_path, default="none")
-                tv_dir = get_config_value(f"local_folder.{s}.tv_shows_directory", self.config_db_path, default="none")
-                if m_dir and m_dir.lower() not in ("none", "empty_setting", "") and os.path.isdir(os.path.normpath(m_dir)):
-                    targets_movies.append((s, os.path.normpath(m_dir)))
-                if tv_dir and tv_dir.lower() not in ("none", "empty_setting", "") and os.path.isdir(os.path.normpath(tv_dir)):
-                    targets_shows.append((s, os.path.normpath(tv_dir)))
+            for s in normalized_slots:
+                cfg = folders_cfg.get(s, {})
+                m_dir = cfg.get("movies_directory", "none")
+                tv_dir = cfg.get("tv_shows_directory", "none")
+                try:
+                    if m_dir and m_dir.lower() not in ("none", "empty_setting", "") and os.path.isdir(os.path.normpath(m_dir)):
+                        targets_movies.append((s, os.path.normpath(m_dir)))
+                except OSError as exc:
+                    log(f"[LocalWatcher] Movie directory unreachable for slot {s} ({m_dir}): {exc}", level=LOGWARNING)
+                try:
+                    if tv_dir and tv_dir.lower() not in ("none", "empty_setting", "") and os.path.isdir(os.path.normpath(tv_dir)):
+                        targets_shows.append((s, os.path.normpath(tv_dir)))
+                except OSError as exc:
+                    log(f"[LocalWatcher] TV directory unreachable for slot {s} ({tv_dir}): {exc}", level=LOGWARNING)
+
+            reachable_targets = set()
+            scanned_slots = set()
 
             # 3. Scan Movies
             for slot, root_dir in targets_movies:
-                for root, _, files in os.walk(root_dir):
+                walk_failed = False
+
+                def _on_walk_error_movie(err):
+                    nonlocal walk_failed
+                    walk_failed = True
+                    log(f"[LocalWatcher] Walk error in movie slot {slot} ({root_dir}): {err}", level=LOGWARNING)
+
+                for root, _, files in os.walk(root_dir, onerror=_on_walk_error_movie):
                     for fname in files:
                         if self._stop_event.is_set():
                             break
@@ -277,10 +346,23 @@ class LocalLibraryWatcher:
                             changed_movies = True
                         else:
                             stats["errors"] += 1
+                    if self._stop_event.is_set():
+                        break
+
+                if not walk_failed and not self._stop_event.is_set():
+                    reachable_targets.add((slot, "movie"))
+                    scanned_slots.add(slot)
 
             # 4. Scan TV Shows
             for slot, root_dir in targets_shows:
-                for root, _, files in os.walk(root_dir):
+                walk_failed = False
+
+                def _on_walk_error_show(err):
+                    nonlocal walk_failed
+                    walk_failed = True
+                    log(f"[LocalWatcher] Walk error in TV slot {slot} ({root_dir}): {err}", level=LOGWARNING)
+
+                for root, _, files in os.walk(root_dir, onerror=_on_walk_error_show):
                     for fname in files:
                         if self._stop_event.is_set():
                             break
@@ -315,9 +397,26 @@ class LocalLibraryWatcher:
                             changed_shows = True
                         else:
                             stats["errors"] += 1
+                    if self._stop_event.is_set():
+                        break
 
-            # 5. Handle deleted files
-            deleted_paths = set(db_files.keys()) - seen_paths
+                if not walk_failed and not self._stop_event.is_set():
+                    reachable_targets.add((slot, "show"))
+                    scanned_slots.add(slot)
+
+            # Persist last_scan_ts for slots whose directories were reachable and scanned
+            if scanned_slots:
+                ts_str = str(time.time())
+                update_config_values(
+                    {f"local_folder.{s}.last_scan_ts": ts_str for s in scanned_slots},
+                    self.config_db_path,
+                )
+
+            # 5. Handle deleted files ONLY for targets that were reachable and completed cleanly
+            deleted_paths = [
+                p for p in (set(db_files.keys()) - seen_paths)
+                if (str(db_files[p][4] or ""), "movie" if db_files[p][3] == "movie" else "show") in reachable_targets
+            ]
             if deleted_paths:
                 with db_connect(self.config_db_path) as conn:
                     cursor = conn.cursor()

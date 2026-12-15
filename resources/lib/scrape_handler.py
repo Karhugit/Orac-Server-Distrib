@@ -531,7 +531,7 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
     if local_task:
         local_results = []
         try:
-            raw_local = await local_task or []
+            raw_local = await asyncio.wait_for(local_task, timeout=15.0) or []
             for rec in raw_local:
                 fpath = rec.get('path') or ''
                 if not fpath:
@@ -550,9 +550,12 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
                     'cache_provider': 'Orac Local',
                     'scrape_provider': 'folders',
                     'is_local': True,
+                    'is_platter': bool(rec.get('is_platter', False)),
                     'local_path': fpath,
                     'url': f'/api/local_folders/stream?file={quote(fpath)}',
                 })
+        except asyncio.TimeoutError:
+            log("[ScrapeHandler] Local folder scan timed out after 15.0s; skipping slow local folders.", level=LOGWARNING)
         except Exception as e:
             log(f"[ScrapeHandler] Error in local folder scan: {e}", level=LOGERROR)
         if local_results:

@@ -4,6 +4,15 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.10] - 2026-12-15
+
+### Added
+- **Platter / Sleeping Drive Support & Drive Type Auto-Detection (`local_folders_handler.py`, `local_library_watcher.py`, `download_manager.py`, `scrape_handler.py`, `http_server.py`, `index.html`)** — Added per-folder **Platter / Sleeping Drive** toggles, configurable **Watcher Scan** schedules (`Every 15 min`, `Every 6 hours` default for platter folders, `Daily (24h)`, and `Manual only`), per-slot **Scan Now** / **Sync All Now** controls, metadata-only drive type auto-detection (`GET /api/local_folders/detect_drive` using Win32 `IOCTL_STORAGE_QUERY_PROPERTY`, Linux sysfs `rotational`, macOS `diskutil`, and network share detection), and a dedicated `GET /api/local_folders/prepare` endpoint that spins up sleeping drives and warms the first/last 64 KB before streaming.
+
+### Fixed
+- **Disk-Free DB-First Local Scraping & Offline-Drive Safety (`local_folders_handler.py`, `local_library_watcher.py`, `download_manager.py`, `http_server.py`)** — Matched `local_media_library` rows in SQLite before any filesystem `stat()` checks, skipped live `os.walk()` / `os.path.isfile()` on platter slots during scrapes and prefetch/Next Episodes lookups, moved `/api/local_folders/stream` file checks off the async event loop, added a `15s` local-scrape timeout guard, and protected `local_media_library` rows from deletion when a drive/mount is temporarily offline or skipped.
+- **Help & Diagnostics Default Port (`index.html`)** — Updated the **Connecting Liberator** documentation port references from `8000` to `5555`.
+
 ## [1.6.9] - 2026-12-14
 
 ### Fixed

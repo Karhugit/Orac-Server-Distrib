@@ -4631,20 +4631,49 @@ def app_factory(
     @app.get("/api/local_folders/config")
     @app.get("/api/web/local_folders")
     async def api_get_local_folders_config(request: Request):
-        from resources.lib.local_folders_handler import get_local_folders_config
+        from resources.lib.local_folders_handler import detect_slot_drive_type, get_local_folders_config
         cfg = get_local_folders_config(app.state.config_db_path)
+        for slot_key, slot_cfg in cfg.items():
+            slot_cfg["detected_drive"] = await asyncio.to_thread(detect_slot_drive_type, slot_cfg)
         return {"success": True, "folders": cfg}
 
     @app.post("/api/local_folders/config")
     @app.post("/api/web/local_folders")
     async def api_save_local_folders_config(request: Request):
-        from resources.lib.local_folders_handler import save_local_folder_config
+        from resources.lib.local_folders_handler import (
+            detect_slot_drive_type,
+            get_local_folders_config,
+            save_local_folder_config,
+        )
         body = await request.json()
         folder_id = body.get("folder_id")
         if not folder_id:
             raise HTTPException(status_code=400, detail="Missing folder_id")
         save_local_folder_config(app.state.config_db_path, folder_id, body)
-        return {"success": True}
+        slot = str(folder_id).lower().replace("folder", "").strip()
+        cfg = get_local_folders_config(app.state.config_db_path)
+        slot_cfg = cfg.get(slot, {})
+        if slot_cfg:
+            slot_cfg["detected_drive"] = await asyncio.to_thread(detect_slot_drive_type, slot_cfg)
+        return {"success": True, "folder": slot_cfg}
+
+    @app.get("/api/local_folders/detect_drive")
+    async def api_local_folders_detect_drive(path: str = Query("")):
+        from resources.lib.local_folders_handler import detect_drive_type
+        info = await asyncio.to_thread(detect_drive_type, unquote(path))
+        return {"success": True, **info}
+
+    @app.get("/api/local_folders/prepare")
+    async def api_local_folders_prepare(file: str = Query(...)):
+        from resources.lib.local_folders_handler import prepare_local_file
+        file_path = unquote(file)
+        res = await asyncio.to_thread(prepare_local_file, file_path, app.state.config_db_path)
+        if not res.get("permitted", True):
+            raise HTTPException(status_code=403, detail="File format not permitted")
+        if not res.get("ready"):
+            status_code = 404 if not res.get("exists") else 500
+            return JSONResponse(status_code=status_code, content={"success": False, **res})
+        return JSONResponse(status_code=200, content={"success": True, **res})
 
     @app.get("/api/local_folders/scan")
     async def api_local_folders_scan(
@@ -4713,15 +4742,16 @@ def app_factory(
         return {"success": True, "results": results}
     @app.post("/api/local_folders/sync")
     @app.get("/api/local_folders/sync")
-    async def api_local_folders_sync(sync: bool = False):
+    async def api_local_folders_sync(sync: bool = False, slot: Optional[str] = None):
         watcher = getattr(app.state, 'local_library_watcher', None)
         if not watcher:
             return JSONResponse(status_code=503, content={"success": False, "error": "Local library watcher not initialized"})
+        target_slots = [slot] if slot else None
         if sync:
-            result = await asyncio.to_thread(watcher.run_scan)
+            result = await asyncio.to_thread(watcher.run_scan, target_slots, True)
             return JSONResponse(status_code=200, content={"success": True, "stats": result})
         else:
-            res = watcher.trigger_scan(synchronous=False)
+            res = watcher.trigger_scan(synchronous=False, slots=target_slots, manual=True)
             return JSONResponse(status_code=200, content={"success": True, **res})
 
     @app.get("/api/local_folders/stream")
@@ -4729,7 +4759,8 @@ def app_factory(
         import mimetypes
         from resources.lib.local_folders_handler import SUPPORTED_VIDEO_EXTENSIONS
         file_path = unquote(file)
-        if not os.path.exists(file_path) or not os.path.isfile(file_path):
+        file_exists = await asyncio.to_thread(lambda: os.path.exists(file_path) and os.path.isfile(file_path))
+        if not file_exists:
             raise HTTPException(status_code=404, detail="Media file not found")
         ext = os.path.splitext(file_path)[-1].lower()
         if ext not in SUPPORTED_VIDEO_EXTENSIONS:

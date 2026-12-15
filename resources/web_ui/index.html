@@ -1978,7 +1978,10 @@
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
                             Local Folder Sources (Server Storage)
                         </span>
-                        <span style="font-size: 0.8rem; color: var(--text-muted);">Configure server directory locations for up to 5 folders. In Liberator, select 'Orac' to scrape from these.</span>
+                        <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+                            <span style="font-size: 0.8rem; color: var(--text-muted);">Configure server directory locations for up to 5 folders. Mark platter/sleeping drives to prevent wake-ups during scrapes.</span>
+                            <button type="button" class="btn-sm-action btn-sm-secondary" onclick="triggerLocalFoldersSync(null, this)">Sync All Now</button>
+                        </div>
                     </div>
 
                     <div id="local-folders-list" style="display: flex; flex-direction: column; gap: 0.75rem; padding: 1rem 0 0.5rem 0;">
@@ -2591,14 +2594,14 @@
                                     <li>Select the <strong>General / Server</strong> tab.</li>
                                     <li>Configure the server host details:
                                         <div class="code-block">Orac Server IP: 192.168.1.100 (or 127.0.0.1 if running on the same PC)
-Orac Server Port: 8000 (default)</div>
+Orac Server Port: 5555 (default)</div>
                                     </li>
                                     <li>Toggle <em>Enable Orac Server Connection</em> to ON.</li>
                                     <li>Click <strong>OK</strong> and verify connectivity in the Liberator status indicator.</li>
                                 </ol>
 
                                 <div class="help-callout">
-                                    ⚙️ <strong>Port Note:</strong> If running Orac in Docker or a custom environment, ensure port <code>8000</code> (or your chosen port) is forwarded and reachable across your local subnet.
+                                    ⚙️ <strong>Port Note:</strong> If running Orac in Docker or a custom environment, ensure port <code>5555</code> (or your chosen port) is forwarded and reachable across your local subnet.
                                 </div>
                             </div>
                         </div>
@@ -8763,6 +8766,29 @@ Orac Server Port: 8000 (default)</div>
             }
         }
 
+        function renderDriveBadge(detectedDrive, hasPath) {
+            if (!hasPath) return '';
+            const info = detectedDrive || { drive_type: 'unknown', label: 'Unknown' };
+            const dt = info.drive_type || 'unknown';
+            let bg = 'rgba(148, 163, 184, 0.14)';
+            let fg = 'var(--text-muted)';
+            let border = 'rgba(148, 163, 184, 0.25)';
+            if (dt === 'hdd') {
+                bg = 'rgba(245, 158, 11, 0.15)';
+                fg = '#fbbf24';
+                border = 'rgba(245, 158, 11, 0.35)';
+            } else if (dt === 'ssd') {
+                bg = 'rgba(16, 185, 129, 0.15)';
+                fg = '#34d399';
+                border = 'rgba(16, 185, 129, 0.35)';
+            } else if (dt === 'network') {
+                bg = 'rgba(56, 189, 248, 0.15)';
+                fg = '#38bdf8';
+                border = 'rgba(56, 189, 248, 0.35)';
+            }
+            return `<span style="font-size: 0.72rem; font-weight: 600; padding: 0.15rem 0.5rem; border-radius: 999px; background: ${bg}; color: ${fg}; border: 1px solid ${border};">${info.label || dt.toUpperCase()}</span>`;
+        }
+
         function renderLocalFoldersUI() {
             const container = document.getElementById('local-folders-list');
             if (!container) return;
@@ -8771,10 +8797,18 @@ Orac Server Port: 8000 (default)</div>
                 const folder = currentLocalFoldersData[String(slot)] || {
                     display_name: `Folder ${slot}`,
                     movies_directory: 'none',
-                    tv_shows_directory: 'none'
+                    tv_shows_directory: 'none',
+                    is_platter: false,
+                    platter_user_set: false,
+                    scan_mode: '15m',
+                    detected_drive: null
                 };
                 const mDir = folder.movies_directory || 'none';
                 const tvDir = folder.tv_shows_directory || 'none';
+                const hasPath = (mDir && mDir.toLowerCase() !== 'none') || (tvDir && tvDir.toLowerCase() !== 'none');
+                const isPlatter = Boolean(folder.is_platter);
+                const scanMode = folder.scan_mode || (isPlatter ? '6h' : '15m');
+                const driveBadge = renderDriveBadge(folder.detected_drive, hasPath);
                 html += `
                     <div class="local-folder-row" style="background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-glass); border-radius: 0.5rem; padding: 0.85rem 1rem; display: flex; flex-direction: column; gap: 0.65rem;">
                         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
@@ -8782,7 +8816,10 @@ Orac Server Port: 8000 (default)</div>
                                 <span style="font-weight: 600; font-size: 0.95rem; color: var(--text-main);">Folder ${slot}</span>
                                 <input type="text" id="lf-display-name-${slot}" class="form-input" style="padding: 0.25rem 0.6rem; font-size: 0.82rem; width: 170px;" value="${folder.display_name || ('Folder ' + slot)}" placeholder="Display Name" onchange="saveLocalFolderSlot('${slot}')">
                             </div>
-                            <span style="font-size: 0.75rem; color: var(--text-muted); font-family: monospace;">Slot ${slot}</span>
+                            <div style="display: flex; align-items: center; gap: 0.5rem;">
+                                ${driveBadge}
+                                <span style="font-size: 0.75rem; color: var(--text-muted); font-family: monospace;">Slot ${slot}</span>
+                            </div>
                         </div>
                         
                         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0.75rem;">
@@ -8790,7 +8827,7 @@ Orac Server Port: 8000 (default)</div>
                             <div style="display: flex; flex-direction: column; gap: 0.25rem;">
                                 <label style="font-size: 0.78rem; color: var(--text-muted); font-weight: 500;">Movies Directory</label>
                                 <div style="display: flex; gap: 0.35rem; align-items: center;">
-                                    <input type="text" id="lf-movies-dir-${slot}" class="form-input" style="flex: 1; font-family: monospace; font-size: 0.8rem; background: rgba(0,0,0,0.25);" value="${mDir}" placeholder="none" onchange="saveLocalFolderSlot('${slot}')">
+                                    <input type="text" id="lf-movies-dir-${slot}" class="form-input" style="flex: 1; font-family: monospace; font-size: 0.8rem; background: rgba(0,0,0,0.25);" value="${mDir}" placeholder="none" onchange="onLocalFolderPathChanged('${slot}')">
                                     <button type="button" class="btn-sm-action btn-sm-secondary" onclick="openDirBrowser('${slot}', 'movies')">Browse</button>
                                     <button type="button" class="btn-sm-action btn-sm-secondary" style="color: #fb7185;" onclick="clearLocalFolderSlot('${slot}', 'movies')">Clear</button>
                                 </div>
@@ -8799,10 +8836,29 @@ Orac Server Port: 8000 (default)</div>
                             <div style="display: flex; flex-direction: column; gap: 0.25rem;">
                                 <label style="font-size: 0.78rem; color: var(--text-muted); font-weight: 500;">TV Shows Directory</label>
                                 <div style="display: flex; gap: 0.35rem; align-items: center;">
-                                    <input type="text" id="lf-tv-dir-${slot}" class="form-input" style="flex: 1; font-family: monospace; font-size: 0.8rem; background: rgba(0,0,0,0.25);" value="${tvDir}" placeholder="none" onchange="saveLocalFolderSlot('${slot}')">
+                                    <input type="text" id="lf-tv-dir-${slot}" class="form-input" style="flex: 1; font-family: monospace; font-size: 0.8rem; background: rgba(0,0,0,0.25);" value="${tvDir}" placeholder="none" onchange="onLocalFolderPathChanged('${slot}')">
                                     <button type="button" class="btn-sm-action btn-sm-secondary" onclick="openDirBrowser('${slot}', 'tv')">Browse</button>
                                     <button type="button" class="btn-sm-action btn-sm-secondary" style="color: #fb7185;" onclick="clearLocalFolderSlot('${slot}', 'tv')">Clear</button>
                                 </div>
+                            </div>
+                        </div>
+
+                        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem; padding-top: 0.35rem; border-top: 1px solid rgba(255,255,255,0.06);">
+                            <label style="display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer; font-size: 0.82rem; color: var(--text-main);" title="Avoid waking sleeping platter drives during scrapes/prefetch lookups; use DB cache and scheduled or manual watcher scans">
+                                <input type="checkbox" id="lf-platter-${slot}" ${isPlatter ? 'checked' : ''} onchange="onPlatterToggleChange('${slot}')" style="width: 15px; height: 15px; accent-color: #f59e0b; cursor: pointer;">
+                                <span>Platter / Sleeping Drive</span>
+                            </label>
+                            <div style="display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap;">
+                                <div style="display: flex; align-items: center; gap: 0.4rem;">
+                                    <label for="lf-scan-mode-${slot}" style="font-size: 0.78rem; color: var(--text-muted);">Watcher Scan</label>
+                                    <select id="lf-scan-mode-${slot}" class="form-input" style="padding: 0.25rem 0.5rem; font-size: 0.8rem; width: auto; min-width: 135px;" onchange="saveLocalFolderSlot('${slot}')">
+                                        <option value="15m" ${scanMode === '15m' ? 'selected' : ''}>Every 15 min</option>
+                                        <option value="6h" ${scanMode === '6h' ? 'selected' : ''}>Every 6 hours</option>
+                                        <option value="24h" ${scanMode === '24h' ? 'selected' : ''}>Daily (24h)</option>
+                                        <option value="manual" ${scanMode === 'manual' ? 'selected' : ''}>Manual only</option>
+                                    </select>
+                                </div>
+                                <button type="button" class="btn-sm-action btn-sm-secondary" onclick="triggerLocalFoldersSync('${slot}', this)">Scan Now</button>
                             </div>
                         </div>
                     </div>
@@ -8811,25 +8867,96 @@ Orac Server Port: 8000 (default)</div>
             container.innerHTML = html;
         }
 
-        async function saveLocalFolderSlot(slot) {
+        function onLocalFolderPathChanged(slot) {
+            saveLocalFolderSlot(slot, { pathChanged: true });
+        }
+
+        function onPlatterToggleChange(slot) {
+            const platterEl = document.getElementById(`lf-platter-${slot}`);
+            const modeEl = document.getElementById(`lf-scan-mode-${slot}`);
+            const checked = Boolean(platterEl?.checked);
+            if (modeEl) {
+                if (checked && modeEl.value === '15m') {
+                    modeEl.value = '6h';
+                } else if (!checked && modeEl.value === '6h') {
+                    modeEl.value = '15m';
+                }
+            }
+            saveLocalFolderSlot(slot, { platterUserSet: true });
+        }
+
+        async function saveLocalFolderSlot(slot, opts = {}) {
+            const existing = currentLocalFoldersData[String(slot)] || {};
             const dispName = document.getElementById(`lf-display-name-${slot}`)?.value || `Folder ${slot}`;
             const mDir = document.getElementById(`lf-movies-dir-${slot}`)?.value || 'none';
             const tvDir = document.getElementById(`lf-tv-dir-${slot}`)?.value || 'none';
+            const platterEl = document.getElementById(`lf-platter-${slot}`);
+            const modeEl = document.getElementById(`lf-scan-mode-${slot}`);
+            let isPlatter = platterEl ? Boolean(platterEl.checked) : Boolean(existing.is_platter);
+            let scanMode = modeEl ? modeEl.value : (existing.scan_mode || (isPlatter ? '6h' : '15m'));
+            const platterUserSet = opts.platterUserSet ? true : Boolean(existing.platter_user_set);
+
+            if (opts.pathChanged && !platterUserSet) {
+                const probePath = (mDir && mDir.toLowerCase() !== 'none') ? mDir : ((tvDir && tvDir.toLowerCase() !== 'none') ? tvDir : '');
+                if (probePath) {
+                    try {
+                        const dRes = await fetch(`/api/local_folders/detect_drive?path=${encodeURIComponent(probePath)}`);
+                        const dData = await dRes.json();
+                        if (dData.success && dData.suggested_platter) {
+                            isPlatter = true;
+                            if (scanMode === '15m') scanMode = '6h';
+                            if (platterEl) platterEl.checked = true;
+                            if (modeEl) modeEl.value = scanMode;
+                        }
+                    } catch (e) {
+                        console.warn('Drive auto-detection failed:', e);
+                    }
+                }
+            }
+
             const payload = {
                 folder_id: slot,
                 display_name: dispName,
                 movies_directory: mDir,
-                tv_shows_directory: tvDir
+                tv_shows_directory: tvDir,
+                is_platter: isPlatter,
+                platter_user_set: platterUserSet,
+                scan_mode: scanMode
             };
             try {
-                await fetch('/api/local_folders/config', {
+                const res = await fetch('/api/local_folders/config', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify(payload)
                 });
-                currentLocalFoldersData[String(slot)] = payload;
+                const data = await res.json();
+                currentLocalFoldersData[String(slot)] = (data && data.folder) ? data.folder : payload;
+                renderLocalFoldersUI();
             } catch (e) {
                 console.error('Error saving local folder slot:', e);
+            }
+        }
+
+        async function triggerLocalFoldersSync(slot = null, btnEl = null) {
+            const origText = btnEl ? btnEl.textContent : '';
+            if (btnEl) {
+                btnEl.disabled = true;
+                btnEl.textContent = 'Scanning...';
+            }
+            try {
+                const url = slot ? `/api/local_folders/sync?slot=${encodeURIComponent(slot)}` : '/api/local_folders/sync';
+                await fetch(url, { method: 'POST' });
+                if (btnEl) btnEl.textContent = 'Scan Started';
+            } catch (e) {
+                console.error('Error triggering local folder scan:', e);
+                if (btnEl) btnEl.textContent = 'Error';
+            } finally {
+                if (btnEl) {
+                    setTimeout(() => {
+                        btnEl.disabled = false;
+                        btnEl.textContent = origText;
+                    }, 2500);
+                }
             }
         }
 
@@ -8954,7 +9081,7 @@ Orac Server Port: 8000 (default)</div>
                 const targetInput = document.getElementById(inputId);
                 if (targetInput) {
                     targetInput.value = selected;
-                    saveLocalFolderSlot(activeSlotForBrowser);
+                    saveLocalFolderSlot(activeSlotForBrowser, { pathChanged: true });
                 }
             }
             toggleDirBrowserModal(false);
