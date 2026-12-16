@@ -4634,7 +4634,11 @@ def app_factory(
         from resources.lib.local_folders_handler import detect_slot_drive_type, get_local_folders_config
         cfg = get_local_folders_config(app.state.config_db_path)
         for slot_key, slot_cfg in cfg.items():
-            slot_cfg["detected_drive"] = await asyncio.to_thread(detect_slot_drive_type, slot_cfg)
+            try:
+                slot_cfg["detected_drive"] = await asyncio.to_thread(detect_slot_drive_type, slot_cfg)
+            except Exception as _exc:
+                log(f"[Orac] Drive detection warning for folder slot {slot_key}: {_exc}", level=LOGWARNING)
+                slot_cfg["detected_drive"] = {"drive_type": "unknown", "label": "Unknown", "suggested_platter": False}
         return {"success": True, "folders": cfg}
 
     @app.post("/api/local_folders/config")
@@ -4654,7 +4658,11 @@ def app_factory(
         cfg = get_local_folders_config(app.state.config_db_path)
         slot_cfg = cfg.get(slot, {})
         if slot_cfg:
-            slot_cfg["detected_drive"] = await asyncio.to_thread(detect_slot_drive_type, slot_cfg)
+            try:
+                slot_cfg["detected_drive"] = await asyncio.to_thread(detect_slot_drive_type, slot_cfg)
+            except Exception as _exc:
+                log(f"[Orac] Drive detection warning for folder slot {slot}: {_exc}", level=LOGWARNING)
+                slot_cfg["detected_drive"] = {"drive_type": "unknown", "label": "Unknown", "suggested_platter": False}
         return {"success": True, "folder": slot_cfg}
 
     @app.get("/api/local_folders/detect_drive")

@@ -171,7 +171,8 @@ def get_slot_scan_interval_seconds(folder_cfg: Dict[str, Any], default_standard_
 def _detect_windows_drive(clean_path: str) -> Dict[str, Any]:
     if clean_path.startswith("\\\\"):
         parts = [p for p in clean_path.lstrip("\\").split("\\") if p]
-        cache_key = f"win:unc:{'\\\\'.join(parts[:2]).lower()}"
+        unc_prefix = "\\\\".join(parts[:2]).lower()
+        cache_key = f"win:unc:{unc_prefix}"
         cached = _DRIVE_TYPE_CACHE.get(cache_key)
         if cached:
             return dict(cached)

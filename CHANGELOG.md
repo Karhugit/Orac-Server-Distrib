@@ -4,6 +4,13 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.11] - 2026-12-16
+
+### Fixed
+- **Python 3.11 / Docker Compatibility for Local Folders (`local_folders_handler.py`)** — Removed a Python 3.12+ (PEP 701) backslash-in-f-string expression in `_detect_windows_drive()` that caused a `SyntaxError` on Python 3.11 (including the official `python:3.11-slim` Docker image), preventing `LocalLibraryWatcher`, `DownloadManager`, local-folder scraping, and `GET /api/local_folders/config` from loading and leaving the Services tab's **Local Folder Sources** pane blank.
+- **Local Folders Endpoint & Web UI Resilience (`http_server.py`, `index.html`)** — Guarded per-slot `detect_slot_drive_type()` calls in `GET/POST /api/local_folders/config` with `try/except` fallbacks to `Unknown`, and updated `fetchLocalFoldersConfig()` in the Web UI to display an inline error notice with a **Retry** button instead of failing silently.
+- **`HEAD /api/local_folders/stream` Support (`http_server.py`)** — Added `@app.head("/api/local_folders/stream")` so Kodi/player `HEAD` probes return `200 OK` instead of `405 Method Not Allowed`.
+
 ## [1.6.10] - 2026-12-15
 
 ### Added

@@ -8754,15 +8754,32 @@ Orac Server Port: 5555 (default)</div>
         let currentBrowserParent = '';
 
         async function fetchLocalFoldersConfig() {
+            const container = document.getElementById('local-folders-list');
             try {
                 const res = await fetch('/api/local_folders/config');
-                const data = await res.json();
-                if (data.success && data.folders) {
-                    currentLocalFoldersData = data.folders;
-                    renderLocalFoldersUI();
+                if (!res.ok) {
+                    throw new Error(`HTTP ${res.status}`);
                 }
+                const data = await res.json();
+                if (!data || !data.success || !data.folders) {
+                    throw new Error(data?.detail || data?.error || 'Invalid response');
+                }
+                currentLocalFoldersData = data.folders;
+                renderLocalFoldersUI();
             } catch (e) {
                 console.error('Error fetching local folders config:', e);
+                if (container) {
+                    const msg = String(e?.message || e || 'Unknown error')
+                        .replace(/&/g, '&amp;')
+                        .replace(/</g, '&lt;')
+                        .replace(/>/g, '&gt;');
+                    container.innerHTML = `
+                        <div style="background: rgba(244, 63, 94, 0.1); border: 1px solid rgba(244, 63, 94, 0.35); border-radius: 0.5rem; padding: 0.85rem 1rem; display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+                            <span style="font-size: 0.85rem; color: #fda4af;">Failed to load local folder sources: ${msg}</span>
+                            <button type="button" class="btn-sm-action btn-sm-secondary" onclick="fetchLocalFoldersConfig()">Retry</button>
+                        </div>
+                    `;
+                }
             }
         }
 
