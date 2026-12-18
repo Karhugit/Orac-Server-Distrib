@@ -1,8 +1,53 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import math
 from .log_utils import log, LOGINFO, LOGERROR
 from resources.lib.date_utils import parse_date_param
 import json
 from .db_utils import get_discover_params_from_db
+
+TMDB_PAGE_SIZE = 20
+TMDB_MAX_PAGE = 500
+DEFAULT_DISCOVER_LIMIT = 300
+MAX_DISCOVER_LIMIT = 500
+
+
+def _first_scalar(val):
+    if isinstance(val, list):
+        return val[0] if val else None
+    return val
+
+
+def apply_discover_noise_filters(processed_params, item_type):
+    """Expands high-level release filters and applies sensible vote_count defaults."""
+    raw_rf = processed_params.pop('release_filter', None)
+    raw_excl = processed_params.pop('exclude_unreleased', None)
+    raw_dig = processed_params.pop('digital_only', None)
+
+    release_filter = str(_first_scalar(raw_rf) or '').strip().lower()
+    exclude_unreleased = str(_first_scalar(raw_excl) or '').strip().lower()
+    digital_only = str(_first_scalar(raw_dig) or '').strip().lower()
+    today = datetime.now().strftime('%Y-%m-%d')
+
+    if item_type == 'movie' and (release_filter == 'digital_only' or digital_only in ('true', '1', 'yes')):
+        processed_params.setdefault('with_release_type', '4|5|6')
+        processed_params.setdefault('release_date.lte', today)
+    elif release_filter == 'exclude_unreleased' or exclude_unreleased in ('true', '1', 'yes'):
+        if item_type == 'movie':
+            processed_params.setdefault('primary_release_date.lte', today)
+        elif item_type == 'tv':
+            processed_params.setdefault('first_air_date.lte', today)
+
+    if 'vote_count.gte' in processed_params:
+        vc_val = str(_first_scalar(processed_params.get('vote_count.gte')) or '').strip()
+        if vc_val in ('', '0'):
+            processed_params.pop('vote_count.gte', None)
+    else:
+        sort_by = str(_first_scalar(processed_params.get('sort_by')) or '').strip().lower()
+        if sort_by.startswith('vote_average.'):
+            processed_params['vote_count.gte'] = '25' if item_type == 'tv' else '50'
+
+    return processed_params
 
 
 
@@ -35,6 +80,22 @@ def handle_discover_request(item_type, query_params, tmdb_handler, ext_indexes_c
         query_name = list(query_params.keys())[0]
 
     log(f"Extracted query_name: '{query_name}'", LOGINFO)
+
+    # Parse pagination parameters (chunk_page is 1-based batch index of size `limit`)
+    raw_page = query_params.get('page', ['1'])[0]
+    try:
+        chunk_page = max(1, int(raw_page))
+    except (TypeError, ValueError):
+        chunk_page = 1
+
+    raw_limit = query_params.get('limit', [str(DEFAULT_DISCOVER_LIMIT)])[0]
+    try:
+        limit = max(TMDB_PAGE_SIZE, min(MAX_DISCOVER_LIMIT, int(raw_limit)))
+    except (TypeError, ValueError):
+        limit = DEFAULT_DISCOVER_LIMIT
+
+    raw_paginated = str(query_params.get('paginated', ['false'])[0]).strip().lower()
+    paginated = raw_paginated in ('true', '1', 'yes')
 
     db_params = None
     if query_name:
@@ -71,9 +132,11 @@ def handle_discover_request(item_type, query_params, tmdb_handler, ext_indexes_c
             'with_watch_providers', 'watch_region',   # provider-filtered indexes
             'with_cast', 'with_origin_country', 'language',
             'vote_count.gte', 'include_adult', 'certification', 'certification.lte',
-            'certification_country',
+            'certification_country', 'release_filter', 'exclude_unreleased', 'digital_only',
         ]
         for key, value in query_params.items():
+            if key in ('name', 'page', 'limit', 'paginated'):
+                continue
             if key in valid_tmdb_params:
                 parsed_date = parse_date_param(value)
                 if parsed_date:
@@ -82,6 +145,8 @@ def handle_discover_request(item_type, query_params, tmdb_handler, ext_indexes_c
                 # This will log any parameters that are not being passed to TMDb.
                 log(f"Skipping unknown or invalid discover parameter: {key}", LOGINFO)
 
+    apply_discover_noise_filters(processed_params, item_type)
+
     # Set default language to en-US if with_original_language is not specified
     if 'language' not in processed_params and 'language' not in query_params:
         processed_params['language'] = 'en-US'
@@ -89,39 +154,63 @@ def handle_discover_request(item_type, query_params, tmdb_handler, ext_indexes_c
     log(f"Discovering '{item_type}' with params: {processed_params}", LOGINFO)
 
     try:
-        all_results = []
-        page = 1
-        total_pages = 1  # Initialize to 1 to ensure the loop runs at least once
+        pages_per_batch = max(1, math.ceil(limit / TMDB_PAGE_SIZE))
+        start_tmdb_page = (chunk_page - 1) * pages_per_batch + 1
+        final_results = []
+        tmdb_total_pages = 0
+        tmdb_total_results = 0
+        last_page_to_fetch = start_tmdb_page - 1
 
-        while len(all_results) < 100:
-            paged_params = processed_params.copy()
-            paged_params['page'] = page
-            
-            data = tmdb_handler.discover_media(item_type, paged_params)
-            
-            if not data:
-                log(f"Failed to fetch data from TMDb for page {page}", LOGERROR)
-                break
+        if start_tmdb_page <= TMDB_MAX_PAGE:
+            first_params = processed_params.copy()
+            first_params['page'] = start_tmdb_page
+            first_data = tmdb_handler.discover_media(item_type, first_params)
 
-            results = data.get('results', [])
-            if not results:
-                break  # No more results, so we stop.
+            if not first_data:
+                log(f"Failed to fetch data from TMDb for page {start_tmdb_page}", LOGERROR)
+            else:
+                page_results = {start_tmdb_page: first_data.get('results') or []}
+                try:
+                    raw_total_pages = int(first_data.get('total_pages') or 1)
+                except (TypeError, ValueError):
+                    raw_total_pages = 1
+                try:
+                    tmdb_total_results = int(first_data.get('total_results') or 0)
+                except (TypeError, ValueError):
+                    tmdb_total_results = 0
 
-            all_results.extend(results)
-            
-            # On the first page, find out total pages.
-            if page == 1:
-                total_pages = data.get('total_pages', 1)
+                tmdb_total_pages = min(max(1, raw_total_pages), TMDB_MAX_PAGE)
+                last_page_to_fetch = min(start_tmdb_page + pages_per_batch - 1, tmdb_total_pages)
 
-            # If we are on the last page, stop.
-            if page >= total_pages:
-                break
+                remaining_pages = list(range(start_tmdb_page + 1, last_page_to_fetch + 1))
+                if remaining_pages:
+                    def _fetch_page(page_num):
+                        p = processed_params.copy()
+                        p['page'] = page_num
+                        data = tmdb_handler.discover_media(item_type, p)
+                        if not data:
+                            log(f"Failed to fetch data from TMDb for page {page_num}", LOGERROR)
+                            return page_num, []
+                        return page_num, data.get('results') or []
 
-            page += 1
+                    with ThreadPoolExecutor(max_workers=5) as executor:
+                        for p_num, p_items in executor.map(_fetch_page, remaining_pages):
+                            page_results[p_num] = p_items
 
-        # Trim to a maximum of 100 items
-        final_results = all_results[:100]
-        
+                seen_ids = set()
+                for p_num in range(start_tmdb_page, last_page_to_fetch + 1):
+                    for item in page_results.get(p_num, []):
+                        item_id = item.get('id') if isinstance(item, dict) else None
+                        if item_id is not None:
+                            if item_id in seen_ids:
+                                continue
+                            seen_ids.add(item_id)
+                        final_results.append(item)
+                        if len(final_results) >= limit:
+                            break
+                    if len(final_results) >= limit:
+                        break
+
         # Format the results to be consistent with other handlers
         formatted_results = []
         if item_type == 'tv':
@@ -158,7 +247,20 @@ def handle_discover_request(item_type, query_params, tmdb_handler, ext_indexes_c
                     'votes': movie.get('vote_count'),
                     'genre_ids': movie.get('genre_ids', [])
                 })
-        
+
+        if paginated:
+            total_chunk_pages = max(1, math.ceil(tmdb_total_pages / pages_per_batch)) if tmdb_total_pages > 0 else 1
+            has_next = (last_page_to_fetch < tmdb_total_pages) and (len(formatted_results) > 0)
+            payload = {
+                'results': formatted_results,
+                'page': chunk_page,
+                'limit': limit,
+                'has_next': has_next,
+                'total_pages': total_chunk_pages,
+                'total_results': min(tmdb_total_results, TMDB_MAX_PAGE * TMDB_PAGE_SIZE),
+            }
+            return 200, json.dumps(payload), "application/json"
+
         return 200, json.dumps(formatted_results), "application/json"
 
     except Exception as e:

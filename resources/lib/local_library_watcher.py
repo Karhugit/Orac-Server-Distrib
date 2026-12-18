@@ -729,6 +729,48 @@ class LocalLibraryWatcher:
         except Exception as e:
             log(f"[LocalWatcher] Error ensuring show {show_tmdb_id} in static DB: {e}", level=LOGERROR)
 
+    @staticmethod
+    def _dedupe_local_items(rows) -> List[Tuple[int, int]]:
+        """Deduplicates local_media_library rows by tmdb_id and trakt_id for list_items sync."""
+        by_tmdb: Dict[int, int] = {}
+        for raw_tmdb, raw_trakt in rows:
+            if raw_tmdb is None:
+                continue
+            try:
+                tmdb_int = int(raw_tmdb)
+            except (TypeError, ValueError):
+                continue
+            if not tmdb_int:
+                continue
+
+            trakt_int: Optional[int] = None
+            if raw_trakt is not None and str(raw_trakt).strip() != "":
+                try:
+                    val = int(raw_trakt)
+                    if val != 0:
+                        trakt_int = val
+                except (TypeError, ValueError):
+                    trakt_int = None
+
+            candidate = trakt_int if trakt_int is not None else -tmdb_int
+            prev = by_tmdb.get(tmdb_int)
+            if prev is None:
+                by_tmdb[tmdb_int] = candidate
+            elif candidate > 0 and prev <= 0:
+                by_tmdb[tmdb_int] = candidate
+            elif prev == -tmdb_int and trakt_int is not None:
+                by_tmdb[tmdb_int] = trakt_int
+
+        deduped: List[Tuple[int, int]] = []
+        seen_trakt = set()
+        for tmdb_int, trakt_int in by_tmdb.items():
+            trakt_str = str(trakt_int)
+            if trakt_str in seen_trakt:
+                continue
+            seen_trakt.add(trakt_str)
+            deduped.append((tmdb_int, trakt_int))
+        return deduped
+
     def _sync_local_lists(self, force: bool = False):
         """
         Maintains the 'Orac Local' lists ('Local Movies' and 'Local TV Shows')
@@ -743,14 +785,14 @@ class LocalLibraryWatcher:
                     FROM local_media_library
                     WHERE media_type = 'movie' AND tmdb_id IS NOT NULL
                 """)
-                local_movies = cursor.fetchall()
+                local_movies = self._dedupe_local_items(cursor.fetchall())
 
                 cursor.execute("""
                     SELECT DISTINCT tmdb_id, trakt_id
                     FROM local_media_library
                     WHERE media_type IN ('show', 'episode') AND tmdb_id IS NOT NULL
                 """)
-                local_shows = cursor.fetchall()
+                local_shows = self._dedupe_local_items(cursor.fetchall())
 
             movies_list_id = "local:movies:orac_local"
             shows_list_id = "local:shows:orac_local"
@@ -808,20 +850,18 @@ class LocalLibraryWatcher:
                 # 3. Synchronize items for Local Movies
                 cursor.execute("DELETE FROM list_items WHERE list_id = ?", (movies_list_id,))
                 for tmdb_id, trakt_id in local_movies:
-                    t_id = trakt_id if trakt_id is not None else -tmdb_id
                     cursor.execute("""
-                        INSERT INTO list_items (list_id, media_type, trakt_id, tmdb_id)
+                        INSERT OR IGNORE INTO list_items (list_id, media_type, trakt_id, tmdb_id)
                         VALUES (?, 'movie', ?, ?)
-                    """, (movies_list_id, str(t_id), str(tmdb_id)))
+                    """, (movies_list_id, str(trakt_id), str(tmdb_id)))
 
                 # 4. Synchronize items for Local TV Shows
                 cursor.execute("DELETE FROM list_items WHERE list_id = ?", (shows_list_id,))
                 for tmdb_id, trakt_id in local_shows:
-                    t_id = trakt_id if trakt_id is not None else -tmdb_id
                     cursor.execute("""
-                        INSERT INTO list_items (list_id, media_type, trakt_id, tmdb_id)
+                        INSERT OR IGNORE INTO list_items (list_id, media_type, trakt_id, tmdb_id)
                         VALUES (?, 'show', ?, ?)
-                    """, (shows_list_id, str(t_id), str(tmdb_id)))
+                    """, (shows_list_id, str(trakt_id), str(tmdb_id)))
 
                 conn.commit()
 

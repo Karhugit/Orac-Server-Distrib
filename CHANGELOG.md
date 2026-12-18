@@ -4,6 +4,16 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.12] - 2026-12-19
+
+### Added
+- **TMDb Discover 300-Item Pagination & Concurrent Fetching (`discover_handler.py`, `sync_trakt_with_db.py`)** — Increased external index batches from 100 to 300 items (15 TMDb pages), added `page`, `limit`, and `paginated` query parameters (preserving plain-list responses when `paginated` is omitted), fetched pages concurrently with `ThreadPoolExecutor(max_workers=5)` in strict order with deduplication, and extended `Add to Library` external index sync from 5 to 15 pages with early stopping.
+- **TMDb Discover Noise Reduction (`discover_handler.py`, `sync_trakt_with_db.py`)** — Added `apply_discover_noise_filters()` supporting dynamic `release_filter` (`exclude_unreleased` and movie `digital_only` via `with_release_type=4|5|6`), stripping `vote_count.gte=0` for explicit no-minimum queries, and automatically applying a minimum vote floor (`50` movies, `25` TV shows) on rating-sorted (`vote_average.*`) queries without an explicit vote count.
+
+### Fixed
+- **Local Library Lists `UNIQUE constraint failed` (`local_library_watcher.py`, `download_manager.py`)** — Added `_dedupe_local_items()` to collapse duplicate `tmdb_id`/`trakt_id` rows (preferring positive Trakt IDs) with `INSERT OR IGNORE` in `LocalLibraryWatcher._sync_local_lists()`, and updated `DownloadManager._auto_index_local_file()` to write `-tmdb_id` for `trakt_id` instead of `None`.
+- **Windows Launcher Python 3.9+ Discovery (`start_server.bat`)** — Replaced the first-match `where` lookup with version-aware probing of `py -3`, all `python3`, and all `python` entries on `PATH`, validating `venv` support, ignoring Microsoft Store stubs and older Python versions, and selecting the newest Python 3.9+ interpreter.
+
 ## [1.6.11] - 2026-12-16
 
 ### Fixed

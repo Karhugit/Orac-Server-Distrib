@@ -1011,17 +1011,21 @@ async def fetch_external_movies_index(trakt_handler, tmdb_handler, index, movie_
         if 'language' not in params:
             params['language'] = 'en-US'
 
+        from resources.lib.discover_handler import apply_discover_noise_filters
+        apply_discover_noise_filters(params, 'movie')
+
         # We want to fetch enough items. Discover usually returns 20 per page.
-        # Let's fetch 5 pages to get up to 100 items.
-        
+        # Fetch up to 15 pages to get up to 300 items.
+
         all_tmdb_items = []
-        for page in range(1, 6):
+        for page in range(1, 16):
             p = params.copy()
             p['page'] = page
             data = tmdb_handler.discover_media('movie', p)
-            if data and 'results' in data:
-                all_tmdb_items.extend(data['results'])
-            else:
+            if not data or not data.get('results'):
+                break
+            all_tmdb_items.extend(data['results'])
+            if page >= min(int(data.get('total_pages') or 1), 500):
                 break
         
         # Deduplicate by ID just in case
@@ -1085,14 +1089,18 @@ async def fetch_external_shows_index(trakt_handler, tmdb_handler, index, tvshows
         if 'language' not in params:
             params['language'] = 'en-US'
 
+        from resources.lib.discover_handler import apply_discover_noise_filters
+        apply_discover_noise_filters(params, 'tv')
+
         all_tmdb_items = []
-        for page in range(1, 6):
+        for page in range(1, 16):
             p = params.copy()
             p['page'] = page
             data = tmdb_handler.discover_media('tv', p)
-            if data and 'results' in data:
-                all_tmdb_items.extend(data['results'])
-            else:
+            if not data or not data.get('results'):
+                break
+            all_tmdb_items.extend(data['results'])
+            if page >= min(int(data.get('total_pages') or 1), 500):
                 break
         
         unique_items = {item['id']: item for item in all_tmdb_items}

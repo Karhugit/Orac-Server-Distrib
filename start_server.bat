@@ -14,29 +14,29 @@ if exist "venv\Scripts\python.exe" (
 echo First run detected - setting up environment...
 echo.
 
-:: Find Python
-where python >nul 2>&1
-if %errorlevel% equ 0 (
-    set PYTHON_CMD=python
-    goto :found_python
-)
-
-where python3 >nul 2>&1
-if %errorlevel% equ 0 (
-    set PYTHON_CMD=python3
-    goto :found_python
-)
+:: Find best available Python 3.9+ with venv support
+set "PYTHON_CMD="
+set "BEST_VER=0"
 
 where py >nul 2>&1
 if %errorlevel% equ 0 (
-    set PYTHON_CMD=py
-    goto :found_python
+    call :check_py_launcher
 )
 
-echo ERROR: Python not found. Please install Python 3.8+ from https://www.python.org/downloads/
-echo Make sure to check "Add Python to PATH" during installation.
-pause
-exit /b 1
+for /f "delims=" %%P in ('where python3 2^>nul') do (
+    call :check_python_exe "%%P"
+)
+
+for /f "delims=" %%P in ('where python 2^>nul') do (
+    call :check_python_exe "%%P"
+)
+
+if not defined PYTHON_CMD (
+    echo ERROR: Python 3.9+ not found. Please install Python 3.9+ from https://www.python.org/downloads/
+    echo Make sure to check "Add Python to PATH" during installation.
+    pause
+    exit /b 1
+)
 
 :found_python
 echo Found Python: %PYTHON_CMD%
@@ -96,3 +96,41 @@ if %errorlevel% equ 42 (
     goto :start_server
 )
 pause
+exit /b 0
+
+:check_py_launcher
+set "CAND_VER="
+del /q "%TEMP%\orac_pyver.tmp" 2>nul
+py -3 -c "import sys,venv;print(sys.version_info[0]*1000+sys.version_info[1])" > "%TEMP%\orac_pyver.tmp" 2>nul
+if not errorlevel 1 (
+    if exist "%TEMP%\orac_pyver.tmp" set /p CAND_VER=<"%TEMP%\orac_pyver.tmp"
+)
+del /q "%TEMP%\orac_pyver.tmp" 2>nul
+if not defined CAND_VER exit /b 0
+echo %CAND_VER%| findstr /r "^[0-9][0-9]*$" >nul 2>&1
+if errorlevel 1 exit /b 0
+if %CAND_VER% lss 3009 exit /b 0
+if %CAND_VER% gtr %BEST_VER% (
+    set "BEST_VER=%CAND_VER%"
+    set "PYTHON_CMD=py -3"
+)
+exit /b 0
+
+:check_python_exe
+set "CAND_EXE=%~1"
+set "CAND_VER="
+del /q "%TEMP%\orac_pyver.tmp" 2>nul
+call "%CAND_EXE%" -c "import sys,venv;print(sys.version_info[0]*1000+sys.version_info[1])" > "%TEMP%\orac_pyver.tmp" 2>nul
+if not errorlevel 1 (
+    if exist "%TEMP%\orac_pyver.tmp" set /p CAND_VER=<"%TEMP%\orac_pyver.tmp"
+)
+del /q "%TEMP%\orac_pyver.tmp" 2>nul
+if not defined CAND_VER exit /b 0
+echo %CAND_VER%| findstr /r "^[0-9][0-9]*$" >nul 2>&1
+if errorlevel 1 exit /b 0
+if %CAND_VER% lss 3009 exit /b 0
+if %CAND_VER% gtr %BEST_VER% (
+    set "BEST_VER=%CAND_VER%"
+    set "PYTHON_CMD="%CAND_EXE%""
+)
+exit /b 0

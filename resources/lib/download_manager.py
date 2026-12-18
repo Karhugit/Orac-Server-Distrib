@@ -1054,6 +1054,12 @@ class DownloadManager:
             mtime = os.path.getmtime(dest_path)
             mtype = "movie" if job.get("media_type") == "movie" else "show"
             slot = str(job.get("folder_slot") or "1")
+            raw_tmdb = job.get("tmdb_id")
+            try:
+                tmdb_int = int(raw_tmdb) if raw_tmdb not in (None, "", 0, "0") else None
+            except (TypeError, ValueError):
+                tmdb_int = None
+            trakt_int = -tmdb_int if tmdb_int else None
             with db_connect(self.config_db_path) as conn:
                 conn.execute(
                     """
@@ -1074,8 +1080,8 @@ class DownloadManager:
                         job.get("year"),
                         job.get("season"),
                         job.get("episode"),
-                        job.get("tmdb_id"),
-                        None,
+                        tmdb_int,
+                        trakt_int,
                         media_info.get("video_codec", ""),
                         media_info.get("audio_codec", ""),
                         media_info.get("resolution", ""),
