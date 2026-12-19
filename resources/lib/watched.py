@@ -392,27 +392,28 @@ def update_next_episode(
 
 
 
-            # Step 1: Find the episode ids
+            # Step 1: Find the episode ids (prefer real positive TMDb ID over placeholders)
             static_cursor.execute("""
                 SELECT episode_trakt_id, tmdb_id FROM episodes WHERE show_id = ?
                 AND season = ? AND episode_number = ?
-                LIMIT 1
+                ORDER BY CASE WHEN tmdb_id > 0 THEN 0 ELSE 1 END, tmdb_id DESC
             """, (show_tmdb_id, season, episode))
 
-            row = static_cursor.fetchone()
-            log(f"[Orac] Found DB episode row: {row}", level=LOGDEBUG)
-            if not row:
+            ep_rows = static_cursor.fetchall()
+            log(f"[Orac] Found DB episode rows: {ep_rows}", level=LOGDEBUG)
+            if not ep_rows:
                 log(f"[Orac] Watched episode show_id {show_tmdb_id} season {season} number {episode} not found in static DB", level=LOGERROR)
                 return
-            episode_trakt_id, episode_tmdb_id = row
+            episode_trakt_id, episode_tmdb_id = ep_rows[0]
 
-            # Step 2: Update watched_episodes
+            # Step 2: Update watched_episodes (update all matching rows if duplicates exist)
             watched_status = 2 if percent_watched >= 90 else (1 if percent_watched > 0 else 0)
             now_str_ms = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.000Z")
-            dynamic_cursor.execute("""
-                INSERT OR REPLACE INTO watched_episodes (user, episode_trakt_id, tmdb_id, season, episode, watched_at, percent_watched, watched_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (username, episode_trakt_id, episode_tmdb_id, season, episode, now_str_ms, percent_watched, watched_status))
+            for row_trakt_id, row_tmdb_id in ep_rows:
+                dynamic_cursor.execute("""
+                    INSERT OR REPLACE INTO watched_episodes (user, episode_trakt_id, tmdb_id, season, episode, watched_at, percent_watched, watched_status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (username, row_trakt_id or episode_trakt_id, row_tmdb_id, season, episode, now_str_ms, percent_watched, watched_status))
 
             # Insert into watched_history for multi-provider sync (resets provider synced timestamps so all authorized services get synced)
             if percent_watched >= 90:

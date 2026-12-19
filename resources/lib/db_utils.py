@@ -345,54 +345,74 @@ def insert_episode_combined(cursor, trakt_episode_data, tmdb_episode_data, show_
         if overview:
             log(f"Episode S{season_number}E{episode_number} of show {show_tmdb_id} is missing an overview. Using show's overview as fallback.", LOGDEBUG)
 
-    # Resolve dynamic DB path and migrate watched status if migrating from placeholder (negative) to real tmdb_id
-    if tmdb_id > 0 and season_number is not None and episode_number is not None:
-        cursor.execute("""
-            SELECT tmdb_id FROM episodes
-            WHERE show_id = ? AND season = ? AND episode_number = ?
-        """, (show_tmdb_id, season_number, episode_number))
-        existing_rows = cursor.fetchall()
-        for (old_tmdb_id,) in existing_rows:
-            if old_tmdb_id < 0 and old_tmdb_id != tmdb_id:
-                log(f"[DB] S{season_number}E{episode_number} tmdb_id is changing from placeholder {old_tmdb_id} to real {tmdb_id}. Migrating watched status.", level=LOGINFO)
-                
-                # Determine dynamic DB path
-                dynamic_db_path = None
-                try:
-                    cursor.execute("PRAGMA database_list")
-                    db_list = cursor.fetchall()
-                    for db in db_list:
-                        if db[1] == 'main' and db[2]:
-                            dynamic_db_path = db[2].replace("static", "dynamic")
-                            break
-                except Exception as e:
-                    log(f"[DB] Error finding dynamic DB path: {e}", level=LOGDEBUG)
+    # Resolve dynamic DB path and prevent duplicate (show_id, season, episode_number) rows
+    preserved_intro = None
+    preserved_outro = None
+    if season_number is not None and episode_number is not None:
+        try:
+            cursor.execute("""
+                SELECT tmdb_id, episode_trakt_id, intro, outro FROM episodes
+                WHERE show_id = ? AND season = ? AND episode_number = ?
+                ORDER BY CASE WHEN tmdb_id > 0 THEN 0 ELSE 1 END, tmdb_id DESC
+            """, (show_tmdb_id, season_number, episode_number))
+            existing_rows = cursor.fetchall()
+        except sqlite3.OperationalError:
+            cursor.execute("""
+                SELECT tmdb_id, episode_trakt_id, NULL, NULL FROM episodes
+                WHERE show_id = ? AND season = ? AND episode_number = ?
+                ORDER BY CASE WHEN tmdb_id > 0 THEN 0 ELSE 1 END, tmdb_id DESC
+            """, (show_tmdb_id, season_number, episode_number))
+            existing_rows = cursor.fetchall()
 
+        if tmdb_id < 0 and existing_rows:
+            # Never insert a negative placeholder when a real positive TMDb ID already exists
+            for ex_tmdb_id, ex_trakt_id, ex_intro, ex_outro in existing_rows:
+                if ex_tmdb_id and ex_tmdb_id > 0:
+                    tmdb_id = ex_tmdb_id
+                    if not trakt_id and ex_trakt_id:
+                        trakt_id = ex_trakt_id
+                    if ex_intro and not preserved_intro:
+                        preserved_intro = ex_intro
+                    if ex_outro and not preserved_outro:
+                        preserved_outro = ex_outro
+                    break
+        elif tmdb_id > 0 and existing_rows:
+            dynamic_db_path = None
+            try:
+                cursor.execute("PRAGMA database_list")
+                for db in cursor.fetchall():
+                    if db[1] == 'main' and db[2]:
+                        dynamic_db_path = db[2].replace("static", "dynamic")
+                        break
+            except Exception as e:
+                log(f"[DB] Error finding dynamic DB path: {e}", level=LOGDEBUG)
+
+            for old_tmdb_id, old_trakt_id, old_intro, old_outro in existing_rows:
+                if old_intro and not preserved_intro:
+                    preserved_intro = old_intro
+                if old_outro and not preserved_outro:
+                    preserved_outro = old_outro
+                if not trakt_id and old_trakt_id:
+                    trakt_id = old_trakt_id
+                if old_tmdb_id == tmdb_id:
+                    continue
+
+                log(
+                    f"[DB] S{season_number}E{episode_number} tmdb_id replacing duplicate {old_tmdb_id} with {tmdb_id}. Migrating watched status.",
+                    level=LOGINFO,
+                )
                 if dynamic_db_path:
                     try:
                         with sqlite3.connect(dynamic_db_path, timeout=10) as d_conn:
-                            d_cursor = d_conn.cursor()
-                            # Check if new tmdb_id already exists in watched_episodes
-                            d_cursor.execute("SELECT 1 FROM watched_episodes WHERE tmdb_id = ?", (tmdb_id,))
-                            if not d_cursor.fetchone():
-                                d_cursor.execute("""
-                                    UPDATE watched_episodes SET tmdb_id = ?
-                                    WHERE tmdb_id = ?
-                                """, (tmdb_id, old_tmdb_id))
-                                d_conn.commit()
-                                log(f"[DB] Successfully migrated watched_episodes from placeholder {old_tmdb_id} to {tmdb_id}", level=LOGINFO)
-                            else:
-                                d_cursor.execute("DELETE FROM watched_episodes WHERE tmdb_id = ?", (old_tmdb_id,))
-                                d_conn.commit()
-                                log(f"[DB] Deleted duplicate watched_episodes placeholder {old_tmdb_id} (real {tmdb_id} already exists)", level=LOGINFO)
+                            _migrate_watched_episode_id(d_conn.cursor(), old_tmdb_id, tmdb_id)
+                            d_conn.commit()
                     except Exception as e:
-                        log(f"[DB] Error updating watched_episodes: {e}", level=LOGERROR)
-                
-                # Delete obsolete negative placeholder row in static episodes
+                        log(f"[DB] Error migrating watched_episodes {old_tmdb_id} -> {tmdb_id}: {e}", level=LOGERROR)
+
                 try:
                     cursor.execute("DELETE FROM episodes WHERE tmdb_id = ?", (old_tmdb_id,))
                 except Exception as e:
-                    log(f"[DB] Error deleting placeholder episode: {e}", level=LOGERROR)
+                    log(f"[DB] Error deleting duplicate episode {old_tmdb_id}: {e}", level=LOGERROR)
 
     raw_air_date = tmdb_episode_data.get("air_date") or trakt_episode_data.get("first_aired") or trakt_episode_data.get("effective_release_date") or ""
     air_date = raw_air_date[:10] if raw_air_date and len(raw_air_date) >= 10 else ""
@@ -414,8 +434,8 @@ def insert_episode_combined(cursor, trakt_episode_data, tmdb_episode_data, show_
                 intro, outro
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                (SELECT intro FROM episodes WHERE tmdb_id = ?),
-                (SELECT outro FROM episodes WHERE tmdb_id = ?)
+                COALESCE((SELECT intro FROM episodes WHERE tmdb_id = ?), ?),
+                COALESCE((SELECT outro FROM episodes WHERE tmdb_id = ?), ?)
             )
         """, (
             trakt_id,
@@ -437,7 +457,9 @@ def insert_episode_combined(cursor, trakt_episode_data, tmdb_episode_data, show_
             episode_type,
             original_title,
             tmdb_id,
-            tmdb_id
+            preserved_intro,
+            tmdb_id,
+            preserved_outro,
         ))
     except sqlite3.OperationalError:
         # Fallback if intro/outro columns do not exist yet
@@ -466,6 +488,127 @@ def insert_episode_combined(cursor, trakt_episode_data, tmdb_episode_data, show_
             episode_type,
             original_title
         ))
+
+
+def _migrate_watched_episode_id(dynamic_cursor, old_tmdb_id, new_tmdb_id):
+    """Merges all per-user watched_episodes rows from old_tmdb_id onto new_tmdb_id."""
+    if old_tmdb_id == new_tmdb_id:
+        return
+    rows = dynamic_cursor.execute("""
+        SELECT user, episode_trakt_id, season, episode, watched_at, percent_watched, watched_status
+        FROM watched_episodes
+        WHERE tmdb_id = ?
+    """, (old_tmdb_id,)).fetchall()
+
+    for user, ep_trakt_id, season, episode, watched_at, percent_watched, watched_status in rows:
+        existing = dynamic_cursor.execute("""
+            SELECT episode_trakt_id, watched_at, percent_watched, watched_status
+            FROM watched_episodes
+            WHERE user = ? AND tmdb_id = ?
+        """, (user, new_tmdb_id)).fetchone()
+
+        new_rank = (int(watched_status or 0), int(percent_watched or 0), str(watched_at or ""))
+        if existing is None:
+            dynamic_cursor.execute("""
+                INSERT INTO watched_episodes (user, episode_trakt_id, tmdb_id, season, episode, watched_at, percent_watched, watched_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (user, ep_trakt_id, new_tmdb_id, season, episode, watched_at, percent_watched, watched_status))
+        else:
+            ex_trakt_id, ex_watched_at, ex_pct, ex_status = existing
+            ex_rank = (int(ex_status or 0), int(ex_pct or 0), str(ex_watched_at or ""))
+            if new_rank > ex_rank:
+                dynamic_cursor.execute("""
+                    UPDATE watched_episodes
+                    SET episode_trakt_id = COALESCE(?, episode_trakt_id),
+                        watched_at = ?,
+                        percent_watched = ?,
+                        watched_status = ?
+                    WHERE user = ? AND tmdb_id = ?
+                """, (ep_trakt_id or ex_trakt_id, watched_at, percent_watched, watched_status, user, new_tmdb_id))
+
+    if rows:
+        dynamic_cursor.execute("DELETE FROM watched_episodes WHERE tmdb_id = ?", (old_tmdb_id,))
+
+
+def dedupe_duplicate_episodes(static_db_path, dynamic_db_path):
+    """Deduplicates duplicate (show_id, season, episode_number) rows, preferring positive tmdb_id."""
+    if not static_db_path or not dynamic_db_path:
+        return 0, 0
+    groups_fixed = 0
+    rows_removed = 0
+    with db_connect(static_db_path) as s_conn, db_connect(dynamic_db_path) as d_conn:
+        s_cur = s_conn.cursor()
+        d_cur = d_conn.cursor()
+
+        dup_groups = s_cur.execute("""
+            SELECT show_id, season, episode_number
+            FROM episodes
+            WHERE season IS NOT NULL AND episode_number IS NOT NULL
+            GROUP BY show_id, season, episode_number
+            HAVING COUNT(*) > 1
+        """).fetchall()
+
+        if not dup_groups:
+            return 0, 0
+
+        for show_id, season, episode_number in dup_groups:
+            try:
+                group_rows = s_cur.execute("""
+                    SELECT tmdb_id, episode_trakt_id, intro, outro
+                    FROM episodes
+                    WHERE show_id = ? AND season = ? AND episode_number = ?
+                    ORDER BY CASE WHEN tmdb_id > 0 THEN 0 ELSE 1 END, tmdb_id DESC
+                """, (show_id, season, episode_number)).fetchall()
+            except sqlite3.OperationalError:
+                group_rows = s_cur.execute("""
+                    SELECT tmdb_id, episode_trakt_id, NULL, NULL
+                    FROM episodes
+                    WHERE show_id = ? AND season = ? AND episode_number = ?
+                    ORDER BY CASE WHEN tmdb_id > 0 THEN 0 ELSE 1 END, tmdb_id DESC
+                """, (show_id, season, episode_number)).fetchall()
+
+            if len(group_rows) < 2:
+                continue
+
+            win_tmdb_id, win_trakt_id, win_intro, win_outro = group_rows[0]
+            merged_trakt = win_trakt_id
+            merged_intro = win_intro
+            merged_outro = win_outro
+
+            for dup_tmdb_id, dup_trakt_id, dup_intro, dup_outro in group_rows[1:]:
+                if not merged_trakt and dup_trakt_id:
+                    merged_trakt = dup_trakt_id
+                if not merged_intro and dup_intro:
+                    merged_intro = dup_intro
+                if not merged_outro and dup_outro:
+                    merged_outro = dup_outro
+
+                _migrate_watched_episode_id(d_cur, dup_tmdb_id, win_tmdb_id)
+                s_cur.execute("DELETE FROM episodes WHERE tmdb_id = ?", (dup_tmdb_id,))
+                rows_removed += 1
+
+            try:
+                if merged_trakt != win_trakt_id or merged_intro != win_intro or merged_outro != win_outro:
+                    s_cur.execute("""
+                        UPDATE episodes
+                        SET episode_trakt_id = COALESCE(episode_trakt_id, ?),
+                            intro = COALESCE(intro, ?),
+                            outro = COALESCE(outro, ?)
+                        WHERE tmdb_id = ?
+                    """, (merged_trakt, merged_intro, merged_outro, win_tmdb_id))
+            except sqlite3.OperationalError:
+                if merged_trakt != win_trakt_id:
+                    s_cur.execute(
+                        "UPDATE episodes SET episode_trakt_id = COALESCE(episode_trakt_id, ?) WHERE tmdb_id = ?",
+                        (merged_trakt, win_tmdb_id),
+                    )
+            groups_fixed += 1
+
+        d_conn.commit()
+        s_conn.commit()
+
+    log(f"[DB] Deduplicated {rows_removed} duplicate episode rows across {groups_fixed} episode groups.", level=LOGINFO)
+    return groups_fixed, rows_removed
 
 def get_discover_params_from_db(cursor, query_name, media_type=None):
     """

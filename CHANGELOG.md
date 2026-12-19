@@ -4,6 +4,14 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.14] - 2026-12-20
+
+### Added
+- **Client Profile Main Menu Catalog (`client_profiles.py`)** — Added `Download Monitor`, `Changelog & Log Utils`, `Kodi Log Viewer`, `Kodi Log Viewer (Old)`, `Upload Kodi Log to Pastebin`, and `Changelog` to `BUILTIN_MENU_ITEMS`, and added `downloads` to `MENU_ICON_OPTIONS`.
+
+### Fixed
+- **Duplicate Episode Deduplication & Watched Sync (`db_utils.py`, `watched.py`, `http_server.py`)** — Prevented negative placeholder episodes from creating duplicate `(show_id, season, episode_number)` rows in `insert_episode_combined()` (migrating watched state and preserving `intro`/`outro` timestamps when replacing stale rows), added startup `dedupe_duplicate_episodes()` cleanup in `http_server.py`, and updated `watched.py:update_next_episode()` to prefer positive `tmdb_id` rows and update all matching rows if duplicates exist.
+
 ## [1.6.13] - 2026-12-19
 
 ### Fixed

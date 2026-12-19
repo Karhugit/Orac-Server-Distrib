@@ -246,6 +246,16 @@ def app_factory(
             name="PosterCleanup"
         ).start()
 
+        # Deduplicate legacy duplicate (show_id, season, episode_number) episode rows
+        try:
+            from resources.lib.db_utils import dedupe_duplicate_episodes
+            dedupe_duplicate_episodes(
+                application.state.tvshows_static_db_path,
+                application.state.tvshows_dynamic_db_path,
+            )
+        except Exception as _dedupe_exc:
+            log(f"[Orac] Error deduplicating duplicate episodes on startup: {_dedupe_exc}", level=LOGERROR)
+
         if getattr(application.state, "tmdb_handler", None):
             def _run_movie_metadata_backfills():
                 application.state.tmdb_handler.backfill_missing_movie_release_dates(

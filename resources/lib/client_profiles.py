@@ -17,6 +17,7 @@ MENU_ICON_OPTIONS = [
     {"value": "folder", "label": "Folder"},
     {"value": "search", "label": "Search"},
     {"value": "settings", "label": "Settings"},
+    {"value": "downloads", "label": "Downloads"},
     {"value": "trending", "label": "Trending / Recommendations"},
     {"value": "discover", "label": "Discover / External Index"},
     {"value": "box_office", "label": "Collections / Box Office"},
@@ -88,6 +89,12 @@ BUILTIN_MENU_ITEMS = [
     {"name": "Tag Manager", "category": "Search & Tools", "mode": "tags.menu", "icon": "settings", "is_folder": True},
     {"name": "Force Orac Resync", "category": "Search & Tools", "mode": "lists.force_sync", "icon": "settings", "is_folder": False},
     {"name": "Addon Settings", "category": "Search & Tools", "mode": "navigator.open_settings", "icon": "settings", "is_folder": False},
+    {"name": "Download Monitor", "category": "Search & Tools", "mode": "downloads.monitor", "icon": "downloads", "is_folder": False},
+    {"name": "Changelog & Log Utils", "category": "Search & Tools", "mode": "navigator.changelog_utils", "icon": "lists", "is_folder": True},
+    {"name": "Kodi Log Viewer", "category": "Search & Tools", "mode": "log_utils.view_log", "icon": "lists", "is_folder": False, "params": {"old": "false"}},
+    {"name": "Kodi Log Viewer (Old)", "category": "Search & Tools", "mode": "log_utils.view_log", "icon": "lists", "is_folder": False, "params": {"old": "true"}},
+    {"name": "Upload Kodi Log to Pastebin", "category": "Search & Tools", "mode": "log_utils.upload_log", "icon": "lists", "is_folder": False},
+    {"name": "Changelog", "category": "Search & Tools", "mode": "navigator.changelog", "icon": "lists", "is_folder": False},
 ]
 
 COLOR_PALETTE = [
