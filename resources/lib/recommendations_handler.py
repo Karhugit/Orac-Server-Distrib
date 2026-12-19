@@ -17,6 +17,7 @@ class VisualDiscoveryEngine:
             self.tmdb_handler.get_movie_details = self.tmdb_handler.get_movie_details_from_tmdb
         self.cache = {}  # Simple in-memory cache: {user_key: (timestamp, data)}
         self.CACHE_TTL = 86400  # 24 hours in seconds
+        self.runtime_cache = {}  # {tmdb_id: {'runtime': int, 'tagline': str, ...}}
 
     def _get_db_connection(self, db_path):
         conn = db_connect(db_path)
@@ -278,8 +279,9 @@ class VisualDiscoveryEngine:
         final_list.sort(key=lambda x: x['final_score'], reverse=True)
         final_list = final_list[:200]
         
-        # Hydrate runtime from local database
+        # Hydrate runtime from local database first
         local_runtimes = {}
+        db_null_runtime_ids = set()
         try:
             with self._get_db_connection(self.movies_static_db_path) as conn:
                 cursor = conn.cursor()
@@ -288,38 +290,126 @@ class VisualDiscoveryEngine:
                     placeholders = ','.join(['?'] * len(pool_ids))
                     cursor.execute(f"SELECT tmdb_id, runtime FROM movies WHERE tmdb_id IN ({placeholders})", pool_ids)
                     for row in cursor.fetchall():
-                        local_runtimes[int(row['tmdb_id'])] = row['runtime']
+                        mid = int(row['tmdb_id'])
+                        rt = row['runtime']
+                        if rt is None:
+                            db_null_runtime_ids.add(mid)
+                        elif rt > 0:
+                            local_runtimes[mid] = rt
         except Exception as e:
             log(f"[DiscoveryEngine] Error fetching local runtimes: {e}", level=LOGERROR)
-            
-        for item in final_list:
-            movie = item['data']
-            tmdb_id = movie.get('id')
-            if tmdb_id and int(tmdb_id) in local_runtimes and local_runtimes[int(tmdb_id)]:
-                movie['runtime'] = local_runtimes[int(tmdb_id)]
-        
+
+        # Build top_picks and genre_shelves first so we only hydrate items that are actually returned
         top_picks = [x['data'] for x in final_list[:100]]
-        
-        # Genre Shelves
-        # "Because you watch [Genre]"
-        genre_shelves = []
+        genre_shelves_raw = []
         for genre_name in top_genres:
             gid = genre_map.get(genre_name)
-            if not gid: continue
-            
-            # Filter pool for this genre
-            shelf_items = []
-            for item in final_list:
-                if gid in item['data'].get('genre_ids', []):
-                    shelf_items.append(item['data'])
-                    
+            if not gid:
+                continue
+            shelf_items = [item['data'] for item in final_list if gid in item['data'].get('genre_ids', [])]
             if shelf_items:
-                # Convert slug to Title Case for display: "science-fiction" -> "Science Fiction"
                 display_title = genre_name.replace("-", " ").title()
-                genre_shelves.append({
+                genre_shelves_raw.append({
                     'title': display_title,
-                    'items': shelf_items[:100]
+                    'items': shelf_items[:100],
                 })
+
+        # Deduplicate movies to be returned across top_picks and all shelves
+        returned_movies = {}
+        for movie in top_picks:
+            mid = movie.get('id')
+            if mid:
+                returned_movies[int(mid)] = movie
+        for shelf in genre_shelves_raw:
+            for movie in shelf['items']:
+                mid = movie.get('id')
+                if mid:
+                    returned_movies[int(mid)] = movie
+
+        def _apply_cached_details(movie_dict, info):
+            rt_val = info.get('runtime')
+            if rt_val and rt_val > 0:
+                movie_dict['runtime'] = rt_val
+            if info.get('tagline') and not movie_dict.get('tagline'):
+                movie_dict['tagline'] = info['tagline']
+            if info.get('imdb_id') and not movie_dict.get('imdb_id'):
+                movie_dict['imdb_id'] = info['imdb_id']
+            if info.get('production_companies') and not movie_dict.get('production_companies'):
+                movie_dict['production_companies'] = info['production_companies']
+            if info.get('production_countries') and not movie_dict.get('production_countries'):
+                movie_dict['production_countries'] = info['production_countries']
+
+        # Apply local DB runtimes and in-memory detail cache; collect misses for TMDb lookup
+        missing_ids = []
+        for mid, movie in returned_movies.items():
+            if mid in local_runtimes:
+                movie['runtime'] = local_runtimes[mid]
+            elif mid in self.runtime_cache:
+                _apply_cached_details(movie, self.runtime_cache[mid])
+            else:
+                missing_ids.append(mid)
+
+        # Hydrate missing runtimes concurrently from TMDb lightweight /movie/{id} endpoint
+        if missing_ids and self.tmdb_handler:
+            detail_fetcher = getattr(self.tmdb_handler, 'get_movie_basic_details', None)
+            if detail_fetcher is None and hasattr(self.tmdb_handler, '_get'):
+                detail_fetcher = lambda _mid: self.tmdb_handler._get(f"/movie/{_mid}")
+
+            if detail_fetcher is not None:
+                sem = asyncio.Semaphore(10)
+                loop = asyncio.get_running_loop()
+
+                async def _fetch_detail(mid):
+                    async with sem:
+                        try:
+                            data = await loop.run_in_executor(None, detail_fetcher, mid)
+                            return mid, data
+                        except Exception as exc:
+                            log(f"[DiscoveryEngine] Failed fetching runtime for TMDb ID {mid}: {exc}", level=LOGWARNING)
+                            return mid, None
+
+                fetched = await asyncio.gather(*[_fetch_detail(mid) for mid in missing_ids])
+                hydrated_count = 0
+                db_backfill_updates = []
+                for mid, data in fetched:
+                    if not isinstance(data, dict):
+                        continue
+                    raw_rt = data.get('runtime')
+                    try:
+                        rt_int = int(raw_rt) if raw_rt is not None else 0
+                    except (TypeError, ValueError):
+                        rt_int = 0
+                    info = {
+                        'runtime': max(0, rt_int),
+                        'tagline': data.get('tagline') or '',
+                        'imdb_id': data.get('imdb_id') or '',
+                        'production_companies': data.get('production_companies') or [],
+                        'production_countries': data.get('production_countries') or [],
+                    }
+                    self.runtime_cache[mid] = info
+                    _apply_cached_details(returned_movies[mid], info)
+                    if rt_int > 0:
+                        hydrated_count += 1
+                        if mid in db_null_runtime_ids:
+                            db_backfill_updates.append((rt_int, mid))
+
+                if db_backfill_updates:
+                    try:
+                        with self._get_db_connection(self.movies_static_db_path) as conn:
+                            conn.executemany(
+                                "UPDATE movies SET runtime = ? WHERE tmdb_id = ? AND runtime IS NULL",
+                                db_backfill_updates,
+                            )
+                            conn.commit()
+                    except Exception as exc:
+                        log(f"[DiscoveryEngine] Error updating NULL runtimes in static DB: {exc}", level=LOGWARNING)
+
+                log(
+                    f"[DiscoveryEngine] Hydrated runtimes from TMDb for {hydrated_count}/{len(missing_ids)} missing recommendation movies.",
+                    level=LOGINFO,
+                )
+
+        genre_shelves = genre_shelves_raw
 
         # Apply formatting after building shelves so we can access genre_ids properly
         from resources.lib.formatting_utils import format_movie
@@ -371,8 +461,6 @@ async def get_recommendations_async(user, movies_dynamic_db_path, movies_static_
     global _engine_instance
     if _engine_instance is None:
         _engine_instance = VisualDiscoveryEngine(movies_dynamic_db_path, movies_static_db_path, tmdb_handler)
-    
-    return await _engine_instance.generate_recommendations(user)
     
     return await _engine_instance.generate_recommendations(user)
 

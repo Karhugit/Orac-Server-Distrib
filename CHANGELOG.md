@@ -4,6 +4,11 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.13] - 2026-12-19
+
+### Fixed
+- **Movie Recommendations Runtime Hydration & Startup Backfill (`recommendations_handler.py`, `tmdb_handler.py`, `http_server.py`)** — Added lightweight `get_movie_basic_details()` (`/movie/{id}`) lookup and concurrent runtime/metadata hydration (`asyncio.Semaphore(10)` + in-memory `runtime_cache`) in `VisualDiscoveryEngine` so recommended movies missing from `movies_static_cache.db` display runtimes, taglines, studios, countries, and IMDb IDs; self-heals `movies.runtime IS NULL` DB rows during hydration and via a startup `backfill_missing_movie_runtimes()` pass in `MovieMetadataBackfill` (leaving `runtime = 0` unreleased titles untouched).
+
 ## [1.6.12] - 2026-12-19
 
 ### Added

@@ -449,6 +449,59 @@ class TMDbAPI:
             log(f"[TMDbAPI] Error backfilling movie release dates: {exc}", level=LOGERROR)
             return updated
 
+    def get_movie_basic_details(self, tmdb_id):
+        """Fetches lightweight /movie/{id} details (runtime, tagline, imdb_id, studios, countries)."""
+        if not tmdb_id:
+            return None
+        return self._get(f"/movie/{tmdb_id}")
+
+    def backfill_missing_movie_runtimes(self, movies_static_db_path):
+        """Backfills movies.runtime WHERE runtime IS NULL from TMDb once at startup."""
+        if not movies_static_db_path:
+            return 0
+        from resources.lib.db_utils import db_connect
+
+        updated = 0
+        try:
+            with db_connect(movies_static_db_path) as conn:
+                cur = conn.cursor()
+                missing_rows = cur.execute(
+                    "SELECT tmdb_id FROM movies WHERE runtime IS NULL"
+                ).fetchall()
+
+            if not missing_rows:
+                return 0
+
+            total = len(missing_rows)
+            pending_updates = []
+            for idx, (tmdb_id,) in enumerate(missing_rows, 1):
+                data = self.get_movie_basic_details(tmdb_id)
+                if not isinstance(data, dict):
+                    continue
+                raw_rt = data.get("runtime")
+                try:
+                    rt_val = int(raw_rt) if raw_rt is not None else -1
+                except (TypeError, ValueError):
+                    rt_val = -1
+                if rt_val >= 0:
+                    pending_updates.append((rt_val, tmdb_id))
+                if len(pending_updates) >= 20 or idx == total:
+                    if pending_updates:
+                        with db_connect(movies_static_db_path) as conn:
+                            conn.executemany(
+                                "UPDATE movies SET runtime = ? WHERE tmdb_id = ? AND runtime IS NULL",
+                                pending_updates,
+                            )
+                            conn.commit()
+                        updated += len(pending_updates)
+                        pending_updates.clear()
+
+            log(f"[TMDbAPI] Backfilled runtimes for {updated}/{total} movies.", level=LOGINFO)
+            return updated
+        except Exception as exc:
+            log(f"[TMDbAPI] Error backfilling movie runtimes: {exc}", level=LOGERROR)
+            return updated
+
 
     def get_full_show_details(self, tmdb_id):
         """

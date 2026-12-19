@@ -247,11 +247,18 @@ def app_factory(
         ).start()
 
         if getattr(application.state, "tmdb_handler", None):
+            def _run_movie_metadata_backfills():
+                application.state.tmdb_handler.backfill_missing_movie_release_dates(
+                    application.state.movies_static_db_path
+                )
+                application.state.tmdb_handler.backfill_missing_movie_runtimes(
+                    application.state.movies_static_db_path
+                )
+
             _threading.Thread(
-                target=application.state.tmdb_handler.backfill_missing_movie_release_dates,
-                args=(application.state.movies_static_db_path,),
+                target=_run_movie_metadata_backfills,
                 daemon=True,
-                name="MovieReleaseDateBackfill",
+                name="MovieMetadataBackfill",
             ).start()
 
         # Local media library watcher and auto-sync worker
