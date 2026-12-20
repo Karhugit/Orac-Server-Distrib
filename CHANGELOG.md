@@ -4,6 +4,11 @@ All notable changes are documented here.
 The distrib repo is tagged with `vX.Y.Z` for each release so the
 in-server update checker can compare against the running version.
 
+## [1.6.15] - 2026-12-20
+
+### Fixed
+- **External Indexes in Lists Manager & Library Toggling (`lists_handler.py`)** — Updated `get_my_lists()` to reconcile `tmdb:index:` rows against `ext_indexes.db` first (attaching `item_type` for Movie/TV Show badges, using `ext_indexes.db` as the authoritative `add_to_library` status, and skipping orphaned rows), imported missing `LOGWARNING`, and updated `update_list_library_status()` to match external indexes by slug or case-insensitive ID (with media-type narrowing) and insert missing `tmdb:index:<slug>` rows into `lists_cache.db` when adding a newly created external index to the library from Kodi.
+
 ## [1.6.14] - 2026-12-20
 
 ### Added

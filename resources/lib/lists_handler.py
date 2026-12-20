@@ -1,6 +1,6 @@
 import sqlite3
 from resources.lib.db_utils import db_connect
-from resources.lib.log_utils import log, LOGDEBUG, LOGERROR, LOGINFO
+from resources.lib.log_utils import log, LOGDEBUG, LOGERROR, LOGINFO, LOGWARNING
 
 def _is_simkl_entry(entry):
     if not isinstance(entry, dict):
@@ -30,8 +30,38 @@ def get_all_lists(db_path, ext_indexes_db_path=None, exclude_empty=False, config
     log(f"[Orac] Total lists found: {len(all_lists)}", level=LOGDEBUG)
     return all_lists
 
+def _norm_ext_media_type(raw):
+    m = str(raw or '').strip().lower()
+    return 'tvshow' if m in ('show', 'tvshow', 'tv') else 'movie'
+
+
 def get_my_lists(db_path, list_name, item_type, ext_indexes_db_path=None, exclude_empty=False, config_db_path=None):
     formatted_lists = []
+    ext_entries = []
+    ext_by_slug = {}
+
+    if ext_indexes_db_path:
+        try:
+            with db_connect(ext_indexes_db_path) as ext_conn:
+                ext_conn.row_factory = sqlite3.Row
+                ext_cursor = ext_conn.cursor()
+                ext_cursor.execute("SELECT id, media_type, parameters, add_to_library FROM external_indexes ORDER BY id")
+                for ext_row in ext_cursor.fetchall():
+                    ext_id = ext_row['id'] or ''
+                    if not ext_id:
+                        continue
+                    slug = ext_id.lower().replace(' ', '-').replace('_', '-')
+                    norm_type = _norm_ext_media_type(ext_row['media_type'])
+                    entry = {
+                        'id': ext_id,
+                        'slug': slug,
+                        'item_type': norm_type,
+                        'add_to_library': 1 if ext_row['add_to_library'] else 0,
+                    }
+                    ext_entries.append(entry)
+                    ext_by_slug.setdefault(slug, []).append(entry)
+        except Exception as e:
+            log(f"[Orac] Error reading external indexes into my lists: {e}", level=LOGERROR)
 
     conn = db_connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -67,61 +97,67 @@ def get_my_lists(db_path, list_name, item_type, ext_indexes_db_path=None, exclud
         cursor.execute(query)
     rows = cursor.fetchall()
 
+    seen_ext_keys = set()
     for row in rows:
         user_display = row['user']
-        if row['list_id'] and row['list_id'].startswith('tmdb:index:'):
-            user_display = 'External Index'
-            
-        formatted_lists.append({
+        entry_dict = {
             'list_id': row['list_id'],
             'name': row['name'],
             'user': user_display,
             'owner': row['user'],
-            'source': row['source'], 
+            'source': row['source'],
             'slug': row['slug'],
             'item_count': row['item_count'],
             'add_to_library': row['add_to_library']
-        })
+        }
+
+        if row['list_id'] and row['list_id'].startswith('tmdb:index:'):
+            entry_dict['user'] = 'External Index'
+            idx_slug = (row['slug'] or row['list_id'].replace('tmdb:index:', '')).lower()
+            if ext_indexes_db_path:
+                matches = ext_by_slug.get(idx_slug) or []
+                if not matches:
+                    # Skip orphaned lists_cache row no longer present in ext_indexes.db
+                    continue
+                if item_type in ('movie', 'tvshow'):
+                    ext_match = next((m for m in matches if m['item_type'] == item_type), None)
+                    if not ext_match:
+                        continue
+                else:
+                    ext_match = matches[0]
+                if exclude_empty and not ext_match['add_to_library']:
+                    continue
+                entry_dict['item_type'] = ext_match['item_type']
+                entry_dict['add_to_library'] = ext_match['add_to_library']
+                seen_ext_keys.add((idx_slug, ext_match['item_type']))
+
+        formatted_lists.append(entry_dict)
 
     conn.close()
 
-    if ext_indexes_db_path:
-        try:
-            with db_connect(ext_indexes_db_path) as ext_conn:
-                ext_conn.row_factory = sqlite3.Row
-                ext_cursor = ext_conn.cursor()
-                if exclude_empty:
-                    ext_cursor.execute("SELECT id, media_type, parameters, add_to_library FROM external_indexes WHERE add_to_library = 1")
-                else:
-                    ext_cursor.execute("SELECT id, media_type, parameters, add_to_library FROM external_indexes")
-                ext_rows = ext_cursor.fetchall()
-                
-                existing_keys = {(l.get('user'), l['slug']) for l in formatted_lists}
-                
-                for ext_row in ext_rows:
-                    m_type = ext_row['media_type']
-                    if item_type == 'movie' and m_type != 'movie':
-                        continue
-                    if item_type == 'tvshow' and m_type not in ['show', 'tvshow', 'tv']:
-                        continue
-                        
-                    slug = ext_row['id'].lower().replace(' ', '-').replace('_', '-')
-                    add_lib = 1 if ext_row['add_to_library'] else 0
-                    
-                    if ('External Index', slug) not in existing_keys:
-                        formatted_lists.append({
-                            'list_id': f"tmdb:index:{slug}",
-                            'name': ext_row['id'],
-                            'user': 'External Index',
-                            'owner': 'tmdb',
-                            'source': 'tmdb',
-                            'slug': slug,
-                            'item_count': 0,
-                            'add_to_library': add_lib
-                        })
-                        existing_keys.add(('External Index', slug))
-        except Exception as e:
-            log(f"[Orac] Error reading external indexes into my lists: {e}", level=LOGERROR)
+    if ext_entries:
+        for ext_entry in ext_entries:
+            if exclude_empty and not ext_entry['add_to_library']:
+                continue
+            if item_type == 'movie' and ext_entry['item_type'] != 'movie':
+                continue
+            if item_type == 'tvshow' and ext_entry['item_type'] != 'tvshow':
+                continue
+            key = (ext_entry['slug'], ext_entry['item_type'])
+            if key in seen_ext_keys:
+                continue
+            formatted_lists.append({
+                'list_id': f"tmdb:index:{ext_entry['slug']}",
+                'name': ext_entry['id'],
+                'user': 'External Index',
+                'owner': 'tmdb',
+                'source': 'tmdb',
+                'slug': ext_entry['slug'],
+                'item_type': ext_entry['item_type'],
+                'item_count': 0,
+                'add_to_library': ext_entry['add_to_library'],
+            })
+            seen_ext_keys.add(key)
 
     formatted_lists = _filter_unauthorized_simkl(formatted_lists, config_db_path)
     log(f"[Orac] Found {len(formatted_lists)} my lists", level=LOGDEBUG)
@@ -362,11 +398,45 @@ def update_list_library_status(params, db_path, ext_indexes_db_path=None):
     
     add_to_library = 1 if update == 'Add' else 0
 
-    if ext_indexes_db_path and slug:
+    if ext_indexes_db_path and (slug or list_name):
         try:
+            slug_key = (slug or '').lower()
+            name_key = list_name or slug or ''
+            req_item_type = str(params.get('item_type') or '').strip().lower()
             with db_connect(ext_indexes_db_path) as ext_conn:
                 ext_cursor = ext_conn.cursor()
-                ext_cursor.execute("UPDATE external_indexes SET add_to_library = ? WHERE LOWER(REPLACE(REPLACE(id, ' ', '-'), '_', '-')) = ?", (add_to_library, slug.lower()))
+                updated_ext = 0
+                if req_item_type in ('movie', 'tvshow', 'show', 'tv'):
+                    if req_item_type == 'movie':
+                        ext_cursor.execute(
+                            """
+                            UPDATE external_indexes
+                            SET add_to_library = ?
+                            WHERE (LOWER(REPLACE(REPLACE(id, ' ', '-'), '_', '-')) = ? OR LOWER(id) = LOWER(?))
+                              AND media_type = 'movie'
+                            """,
+                            (add_to_library, slug_key, name_key),
+                        )
+                    else:
+                        ext_cursor.execute(
+                            """
+                            UPDATE external_indexes
+                            SET add_to_library = ?
+                            WHERE (LOWER(REPLACE(REPLACE(id, ' ', '-'), '_', '-')) = ? OR LOWER(id) = LOWER(?))
+                              AND media_type IN ('show', 'tvshow', 'tv')
+                            """,
+                            (add_to_library, slug_key, name_key),
+                        )
+                    updated_ext = ext_cursor.rowcount
+                if updated_ext == 0:
+                    ext_cursor.execute(
+                        """
+                        UPDATE external_indexes
+                        SET add_to_library = ?
+                        WHERE LOWER(REPLACE(REPLACE(id, ' ', '-'), '_', '-')) = ? OR LOWER(id) = LOWER(?)
+                        """,
+                        (add_to_library, slug_key, name_key),
+                    )
                 ext_conn.commit()
         except Exception as e:
             log(f"[Orac] Error updating add_to_library in external_indexes: {e}", level=LOGERROR)
@@ -462,6 +532,18 @@ def update_list_library_status(params, db_path, ext_indexes_db_path=None):
                     "UPDATE lists SET add_to_library = ?, last_checked = '1970-01-01T00:00:00.000Z' WHERE list_id = ?",
                     (add_to_library, list_id)
                 )
+                if cursor.rowcount == 0 and str(list_id).startswith('tmdb:index:'):
+                    idx_slug = slug or str(list_id).replace('tmdb:index:', '')
+                    idx_name = list_name or idx_slug
+                    cursor.execute(
+                        """
+                        INSERT OR REPLACE INTO lists (
+                            list_id, source, user, owned_by_user, slug, name, description,
+                            last_checked, item_count_movies, item_count_shows, add_to_library
+                        ) VALUES (?, 'tmdb', 'tmdb', 0, ?, ?, ?, '1970-01-01T00:00:00.000Z', 0, 0, 1)
+                        """,
+                        (list_id, idx_slug, idx_name, f"External Index: {idx_name}"),
+                    )
             else:
                 cursor.execute("UPDATE lists SET add_to_library = ? WHERE list_id = ?", (add_to_library, list_id))
                 cursor.execute("DELETE FROM list_items WHERE list_id = ?", (list_id,))
