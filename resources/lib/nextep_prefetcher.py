@@ -7,11 +7,12 @@ within a configurable total GB storage cap, and deletes watched auto-prefetched
 episodes cleanly without ever touching manual downloads (auto_prefetch=0).
 """
 import asyncio
+import gc
 import json
 import threading
 import time
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from resources.lib.config_handler import (
     get_config_value,
@@ -25,6 +26,7 @@ from resources.lib.scrape_handler import handle_scrape_request
 
 PREFETCH_SWEEP_INTERVAL_SECONDS = 900  # 15 minutes
 PREFETCH_STARTUP_DELAY_SECONDS = 15
+PREFETCH_NO_MATCH_BACKOFF_SECONDS = (3600, 10800, 21600)  # 1h, 3h, 6h
 
 MIN_QUALITY_CHOICES = {
     "any": 0,
@@ -206,6 +208,16 @@ class NextEpisodePrefetcher:
             "last_result": None,
             "last_error": None,
         }
+        self._no_match_backoff: Dict[Tuple[int, int, int], Tuple[float, int]] = {}
+        self._last_backoff_cfg: Optional[Tuple[str, int]] = None
+
+    def _clear_backoff_for_show(self, tmdb_id: int):
+        """Removes cached no-match backoff entries for a watched or dropped show."""
+        target_id = int(tmdb_id)
+        with self._status_lock:
+            stale_keys = [k for k in self._no_match_backoff if k[0] == target_id]
+            for k in stale_keys:
+                self._no_match_backoff.pop(k, None)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -304,6 +316,7 @@ class NextEpisodePrefetcher:
         """Cleans up watched auto-prefetch files (when percent >= 80) and triggers a follow-up sweep."""
         if int(percent_watched or 0) < 80:
             return
+        self._clear_backoff_for_show(int(tmdb_id))
         config_db_path = getattr(self.app_state, "config_db_path", None)
         dm = getattr(self.app_state, "download_manager", None)
         if not config_db_path:
@@ -325,6 +338,7 @@ class NextEpisodePrefetcher:
 
     def on_show_dropped_or_watched(self, tmdb_id: int):
         """Cleans up all auto-prefetch files for a show marked fully watched or dropped."""
+        self._clear_backoff_for_show(int(tmdb_id))
         config_db_path = getattr(self.app_state, "config_db_path", None)
         dm = getattr(self.app_state, "download_manager", None)
         if not config_db_path:
@@ -397,6 +411,7 @@ class NextEpisodePrefetcher:
             "queued": 0,
             "skipped_existing": 0,
             "skipped_unaired": 0,
+            "skipped_cooldown": 0,
             "skipped_no_match": 0,
             "stopped_reason": None,
         }
@@ -430,6 +445,12 @@ class NextEpisodePrefetcher:
                 summary["stopped_reason"] = "storage_cap_zero"
                 return summary
 
+            current_backoff_cfg = (cfg["min_quality"], cap_bytes)
+            with self._status_lock:
+                if self._last_backoff_cfg != current_backoff_cfg:
+                    self._no_match_backoff.clear()
+                    self._last_backoff_cfg = current_backoff_cfg
+
             username = get_trakt_user(config_db_path)
             next_eps = get_next_episodes(
                 self.app_state.tvshows_dynamic_db_path,
@@ -440,6 +461,22 @@ class NextEpisodePrefetcher:
                 lists_db_path=getattr(self.app_state, "lists_db_path", None),
                 config_db_path=config_db_path,
             )
+
+            active_keys = set()
+            for ep in next_eps:
+                s_id = ep.get("show_tmdb_id") or ep.get("tmdb_id")
+                s_num = ep.get("season")
+                e_num = ep.get("episode_number") if ep.get("episode_number") is not None else ep.get("episode")
+                if s_id is None or s_num is None or e_num is None:
+                    continue
+                try:
+                    active_keys.add((int(s_id), int(s_num), int(e_num)))
+                except (ValueError, TypeError):
+                    continue
+            with self._status_lock:
+                stale_keys = [k for k in self._no_match_backoff if k not in active_keys]
+                for k in stale_keys:
+                    self._no_match_backoff.pop(k, None)
 
             log(
                 f"[Prefetch] Starting sweep over {len(next_eps)} next episode(s) "
@@ -473,6 +510,14 @@ class NextEpisodePrefetcher:
                     summary["skipped_existing"] += 1
                     continue
 
+                ep_key = (show_tmdb_id_int, season_int, episode_int)
+                if not force:
+                    with self._status_lock:
+                        backoff_entry = self._no_match_backoff.get(ep_key)
+                    if backoff_entry and time.monotonic() < backoff_entry[0]:
+                        summary["skipped_cooldown"] += 1
+                        continue
+
                 used_bytes = dm.get_prefetch_storage_bytes()
                 remaining_bytes = cap_bytes - used_bytes
                 if remaining_bytes <= 0:
@@ -489,13 +534,24 @@ class NextEpisodePrefetcher:
                 )
                 if not chosen:
                     summary["skipped_no_match"] += 1
+                    with self._status_lock:
+                        prev_misses = self._no_match_backoff.get(ep_key, (0.0, 0))[1]
+                        miss_count = prev_misses + 1
+                        delay_s = PREFETCH_NO_MATCH_BACKOFF_SECONDS[
+                            min(miss_count - 1, len(PREFETCH_NO_MATCH_BACKOFF_SECONDS) - 1)
+                        ]
+                        self._no_match_backoff[ep_key] = (time.monotonic() + delay_s, miss_count)
                     log(
                         f"[Prefetch] No qualifying cached source (>= {cfg['min_quality']}, "
                         f"fits remaining {remaining_bytes / (1024 ** 3):.2f} GB) for "
-                        f"{ep.get('title')} S{season_int:02d}E{episode_int:02d}.",
+                        f"{ep.get('title')} S{season_int:02d}E{episode_int:02d} "
+                        f"(backoff {delay_s // 3600}h, miss #{miss_count}).",
                         level=LOGDEBUG,
                     )
                     continue
+
+                with self._status_lock:
+                    self._no_match_backoff.pop(ep_key, None)
 
                 provider = chosen.get("debrid") or chosen.get("cache_provider") or chosen.get("provider") or "Direct"
                 show_title = ep.get("title") or ep.get("original_title") or f"TMDB {show_tmdb_id_int}"
@@ -548,6 +604,8 @@ class NextEpisodePrefetcher:
                 self._state["last_error"] = str(e)
             return {"success": False, "error": str(e)}
         finally:
+            if summary.get("checked", 0) > 0:
+                gc.collect()
             with self._status_lock:
                 self._state["running"] = False
             self._sweep_lock.release()

@@ -26,6 +26,7 @@ from resources.scrapers.uindex import UIndexService
 from resources.scrapers.meteor import MeteorService
 from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGWARNING, LOGDEBUG
 from resources.lib.scraper_db import ScraperDB
+from resources.scrapers.thread_manager_opt import resource_manager
 
 class ScraperManager:
     """Manages scrapers within your existing HTTP service"""
@@ -35,6 +36,18 @@ class ScraperManager:
         self.executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix="scraper")
         self.db = ScraperDB()
         self._init_scrapers()
+
+    def shutdown(self, wait=False):
+        """Shuts down the manager executor and shared scraper thread pool."""
+        try:
+            if self.executor is not None:
+                self.executor.shutdown(wait=wait)
+        except Exception:
+            pass
+        try:
+            resource_manager.shutdown(wait=wait)
+        except Exception:
+            pass
     
     def _init_scrapers(self):
         """Initialize available scrapers and register in DB"""

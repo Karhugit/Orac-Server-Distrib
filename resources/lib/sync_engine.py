@@ -1276,13 +1276,16 @@ def fetch_trakt_dropped(trakt_handler, config_db_path, force=False):
 
     dropped_tmdb_ids = set()
     PAGE_SIZE = 250
+    remote_dropped_at = ""
+    fetch_ok = True
     try:
         # Activity-based change detection
         if not force and config_db_path:
             la_resp = trakt_handler._get("/sync/last_activities", authenticated=True)
             if la_resp and la_resp.status_code == 200:
                 la_data = la_resp.json()
-                remote_dropped_at = la_data.get("shows", {}).get("hidden_at", "")
+                shows_act = la_data.get("shows", {}) or {}
+                remote_dropped_at = shows_act.get("dropped_at") or shows_act.get("hidden_at") or ""
                 local_dropped_at = get_config_value("trakt_shows_dropped_synced_at", config_db_path, "")
                 if remote_dropped_at and local_dropped_at and remote_dropped_at <= local_dropped_at:
                     log("[Sync Engine] Trakt dropped shows unchanged — skipping fetch.", level=LOGINFO)
@@ -1297,6 +1300,7 @@ def fetch_trakt_dropped(trakt_handler, config_db_path, force=False):
             if not resp or resp.status_code != 200:
                 log(f"[Sync Engine] Trakt dropped shows page {page} failed: "
                     f"{resp.status_code if resp else 'no response'}", level=LOGWARNING)
+                fetch_ok = False
                 break
             items = resp.json()
             for item in items:
@@ -1309,6 +1313,8 @@ def fetch_trakt_dropped(trakt_handler, config_db_path, force=False):
             page += 1
 
         log(f"[Sync Engine] Trakt dropped shows fetched: {len(dropped_tmdb_ids)}", level=LOGINFO)
+        if fetch_ok and config_db_path and remote_dropped_at:
+            update_config_values({"trakt_shows_dropped_synced_at": remote_dropped_at}, config_db_path)
     except Exception as e:
         log(f"[Sync Engine] Error fetching Trakt dropped shows: {e}", level=LOGERROR)
     return dropped_tmdb_ids
@@ -1509,7 +1515,7 @@ def bulk_sync_dropped(tvshows_static_db, trakt_handler, config_db_path):
                 )
                 simkl_rows = cursor.fetchall()
                 if simkl_rows:
-                    shows_payload = [{"ids": {"tmdb": r[0]}, "status": "dropped"} for r in simkl_rows]
+                    shows_payload = [{"to": "dropped", "ids": {"tmdb": r[0]}} for r in simkl_rows]
                     if send_drop_to_simkl(config_db_path, shows_payload):
                         conn.executemany(
                             "UPDATE shows SET simkl_dropped_synced_at = ? WHERE show_tmdb_id = ?",
@@ -1551,6 +1557,20 @@ def send_drop_to_trakt(trakt_handler, show_items):
     try:
         resp = trakt_handler.post("/users/hidden/dropped", json=payload)
         if resp and resp.status_code in (200, 201, 204):
+            if getattr(resp, "content", None):
+                try:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        added_shows = (data.get("added") or {}).get("shows", 0)
+                        existing_shows = (data.get("existing") or {}).get("shows", 0)
+                        not_found_shows = (data.get("not_found") or {}).get("shows") or []
+                        log(
+                            f"[Sync Engine] Trakt drop response: added={added_shows}, "
+                            f"existing={existing_shows}, not_found={len(not_found_shows)}",
+                            level=LOGINFO,
+                        )
+                except Exception:
+                    pass
             return True
         log(f"[Sync Engine] Trakt drop push failed: {resp.status_code if resp else 'no response'} - {resp.text if resp else ''}", level=LOGERROR)
     except Exception as e:
@@ -1560,22 +1580,41 @@ def send_drop_to_trakt(trakt_handler, show_items):
 
 def send_drop_to_simkl(config_db_path, show_items):
     """
-    Push a list of shows as dropped to Simkl via POST /sync/add-items.
-    show_items: list of {"ids": {"tmdb": ...}, "status": "dropped"} dicts.
+    Push a list of shows as dropped to Simkl via POST /sync/add-to-list.
+    show_items: list of {"to": "dropped", "ids": {"tmdb": ...}} dicts.
     Returns True on success.
     """
     from resources.lib.config_handler import get_config_value
-    token = get_config_value("simkl.token", config_db_path)
-    client_id = get_config_value("simkl.client", config_db_path)
-    if not token or not client_id or not show_items:
+    from resources.lib.simkl_api import ensure_valid_simkl_token, get_effective_simkl_client_id
+    token = ensure_valid_simkl_token(config_db_path) or get_config_value("simkl.token", config_db_path)
+    client_id = get_effective_simkl_client_id(config_db_path)
+    if not token or not client_id or token == "empty_setting" or client_id == "empty_setting" or not show_items:
         return False
+    normalized_items = []
+    for item in show_items:
+        entry = dict(item)
+        entry.pop("status", None)
+        entry["to"] = entry.get("to") or "dropped"
+        normalized_items.append(entry)
     headers = get_simkl_headers(token=token, client_id=client_id)
     params = get_simkl_params(client_id)
-    payload = {"shows": show_items}
-    log(f"[Sync Engine] Pushing {len(show_items)} dropped show(s) to Simkl.", level=LOGINFO)
+    payload = {"shows": normalized_items}
+    log(f"[Sync Engine] Pushing {len(normalized_items)} dropped show(s) to Simkl.", level=LOGINFO)
     try:
-        resp = simkl_post('https://api.simkl.com/sync/add-items', params=params, headers=headers, json=payload, timeout=20)
+        resp = simkl_post('https://api.simkl.com/sync/add-to-list', params=params, headers=headers, json=payload, timeout=20)
         if resp.status_code in (200, 201, 204):
+            if getattr(resp, "content", None):
+                try:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        added_shows = len((data.get("added") or {}).get("shows") or [])
+                        not_found_shows = len((data.get("not_found") or {}).get("shows") or [])
+                        log(
+                            f"[Sync Engine] Simkl drop response: added={added_shows}, not_found={not_found_shows}",
+                            level=LOGINFO,
+                        )
+                except Exception:
+                    pass
             return True
         log(f"[Sync Engine] Simkl drop push failed: {resp.status_code} - {resp.text}", level=LOGERROR)
     except Exception as e:

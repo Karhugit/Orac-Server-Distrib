@@ -8,6 +8,9 @@ from collections import defaultdict, Counter
 from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGWARNING
 
 class VisualDiscoveryEngine:
+    MAX_USER_CACHE_ENTRIES = 20
+    MAX_RUNTIME_CACHE_ENTRIES = 1000
+
     def __init__(self, movies_dynamic_db_path, movies_static_db_path, tmdb_handler):
         self.movies_dynamic_db_path = movies_dynamic_db_path
         self.movies_static_db_path = movies_static_db_path
@@ -18,6 +21,24 @@ class VisualDiscoveryEngine:
         self.cache = {}  # Simple in-memory cache: {user_key: (timestamp, data)}
         self.CACHE_TTL = 86400  # 24 hours in seconds
         self.runtime_cache = {}  # {tmdb_id: {'runtime': int, 'tagline': str, ...}}
+
+    def _set_runtime_cache(self, mid, info):
+        """Stores movie runtime metadata in a bounded FIFO cache."""
+        if mid not in self.runtime_cache and len(self.runtime_cache) >= self.MAX_RUNTIME_CACHE_ENTRIES:
+            self.runtime_cache.pop(next(iter(self.runtime_cache)))
+        self.runtime_cache[mid] = info
+
+    def _set_user_cache(self, user, output, now=None):
+        """Prunes expired entries and stores user recommendations within MAX_USER_CACHE_ENTRIES."""
+        if now is None:
+            now = time.time()
+        expired_users = [k for k, (ts, _) in self.cache.items() if (now - ts) >= self.CACHE_TTL]
+        for k in expired_users:
+            self.cache.pop(k, None)
+        if user not in self.cache and len(self.cache) >= self.MAX_USER_CACHE_ENTRIES:
+            oldest_user = min(self.cache.items(), key=lambda item: item[1][0])[0]
+            self.cache.pop(oldest_user, None)
+        self.cache[user] = (now, output)
 
     def _get_db_connection(self, db_path):
         conn = db_connect(db_path)
@@ -386,7 +407,7 @@ class VisualDiscoveryEngine:
                         'production_companies': data.get('production_companies') or [],
                         'production_countries': data.get('production_countries') or [],
                     }
-                    self.runtime_cache[mid] = info
+                    self._set_runtime_cache(mid, info)
                     _apply_cached_details(returned_movies[mid], info)
                     if rt_int > 0:
                         hydrated_count += 1
@@ -424,7 +445,7 @@ class VisualDiscoveryEngine:
         }
         
         # Update Cache
-        self.cache[user] = (time.time(), output)
+        self._set_user_cache(user, output)
         
         return output
 

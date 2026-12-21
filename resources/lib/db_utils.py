@@ -8,6 +8,19 @@ from datetime import datetime
 # Central SQLite connection helper
 # ---------------------------------------------------------------------------
 
+class _ClosingConnection(sqlite3.Connection):
+    """sqlite3.Connection subclass that commits/rolls back and closes on `with` exit."""
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            try:
+                self.close()
+            except Exception:
+                pass
+
+
 def db_connect(path, timeout=30.0, **kwargs):
     """
     Drop-in replacement for sqlite3.connect() that applies best-practice
@@ -24,16 +37,22 @@ def db_connect(path, timeout=30.0, **kwargs):
                          Python-level timeout.
     - synchronous=NORMAL — safe default; faster than FULL without the
                            durability risk of OFF.
+    - auto-close on `with` exit — commits/rolls back and closes the
+                                  connection immediately via _ClosingConnection.
+                                  Calling db_connect() without `with` still
+                                  works identically for manual conn.close().
 
     In-memory databases (':memory:') are left untouched because WAL is
     not meaningful for them.
     """
+    kwargs.setdefault("factory", _ClosingConnection)
     conn = sqlite3.connect(path, timeout=timeout, **kwargs)
     if path != ':memory:':
         try:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA cache_size = -2000")
         except Exception:
             pass  # never let pragma failures prevent normal operation
     return conn
@@ -403,7 +422,7 @@ def insert_episode_combined(cursor, trakt_episode_data, tmdb_episode_data, show_
                 )
                 if dynamic_db_path:
                     try:
-                        with sqlite3.connect(dynamic_db_path, timeout=10) as d_conn:
+                        with db_connect(dynamic_db_path, timeout=10) as d_conn:
                             _migrate_watched_episode_id(d_conn.cursor(), old_tmdb_id, tmdb_id)
                             d_conn.commit()
                     except Exception as e:

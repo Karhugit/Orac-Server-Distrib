@@ -33,7 +33,7 @@ def add_external_index(params, external_indexes_db_path):
     """Add or update an external index in the external indexes database"""
     try:
         # Set a longer timeout to handle potential locks
-        with sqlite3.connect(external_indexes_db_path, timeout=10.0) as conn:
+        with db_connect(external_indexes_db_path, timeout=10.0) as conn:
             cursor = conn.cursor()
             original_label = params.get('original_label')
             label = params.get('label')
@@ -69,7 +69,7 @@ def del_external_index(params, external_indexes_db_path):
     """Delete an external index from the external indexes database"""
     try:
         # Set a longer timeout to handle potential locks
-        with sqlite3.connect(external_indexes_db_path, timeout=10.0) as conn:
+        with db_connect(external_indexes_db_path, timeout=10.0) as conn:
             cursor = conn.cursor()
             index_id = params.get('index_id')
             item_type = params.get('item_type')
@@ -103,7 +103,7 @@ def get_active_external_indexes(external_indexes_db_path):
     Get all external indexes that are marked for addition to the library.
     """
     try:
-        with sqlite3.connect(external_indexes_db_path, timeout=10.0) as conn:
+        with db_connect(external_indexes_db_path, timeout=10.0) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("""

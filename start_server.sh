@@ -10,6 +10,8 @@ echo
 
 run_orac_loop() {
     export ORAC_LAUNCHER_LOOP=1
+    # Limit glibc malloc arenas to reduce RSS retention on Linux / Raspberry Pi
+    export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
     while true; do
         echo "Checking for updated dependencies..."
         venv/bin/pip install -q -r requirements.txt

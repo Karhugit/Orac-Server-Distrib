@@ -14,6 +14,7 @@ Responsibilities:
 import sqlite3
 import time
 from resources.lib.log_utils import log, LOGERROR, LOGDEBUG, LOGINFO
+from resources.lib.db_utils import db_connect
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -26,7 +27,7 @@ def init_watch_providers_db(db_path: str) -> bool:
     config DB if it does not already exist.
     """
     try:
-        with sqlite3.connect(db_path, timeout=15) as conn:
+        with db_connect(db_path, timeout=15) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS watch_providers (
                     provider_id   INTEGER PRIMARY KEY,
@@ -107,7 +108,7 @@ def sync_watch_providers(tmdb_handler, config_db_path: str, region: str | None =
             log("[Providers] No provider data returned from TMDB — aborting upsert.", level=LOGDEBUG)
             return False
 
-        with sqlite3.connect(config_db_path, timeout=15) as conn:
+        with db_connect(config_db_path, timeout=15) as conn:
             conn.executemany(
                 """
                 INSERT INTO watch_providers
@@ -151,7 +152,7 @@ def get_watch_providers(config_db_path: str, media_type: str | None = None) -> l
     Each item:  {id, name, logo_path, for_movie, for_tv}
     """
     try:
-        with sqlite3.connect(config_db_path, timeout=10) as conn:
+        with db_connect(config_db_path, timeout=10) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 

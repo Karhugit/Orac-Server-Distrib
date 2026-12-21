@@ -412,6 +412,8 @@ def app_factory(
             application.state.nextep_prefetcher.stop()
         if getattr(application.state, 'download_manager', None):
             application.state.download_manager.stop()
+        if getattr(application.state, 'scraper_manager', None):
+            application.state.scraper_manager.shutdown(wait=False)
         log("[Orac] Setup teardown complete", level=LOGINFO)
 
     app = FastAPI(lifespan=lifespan)
@@ -5231,6 +5233,22 @@ def app_factory(
         if not deleted:
             return JSONResponse(status_code=404, content={"success": False, "error": "Profile not found"})
         return JSONResponse(status_code=200, content={"success": True})
+
+    @app.get("/api/debug/memory")
+    async def api_debug_memory(
+        gc_collect: bool = Query(False, alias="gc"),
+        tracemalloc: Optional[str] = Query(None),
+        top: int = Query(15, ge=1, le=50),
+    ):
+        from resources.lib.memory_diagnostics import collect_memory_diagnostics
+        report = await asyncio.to_thread(
+            collect_memory_diagnostics,
+            app.state,
+            run_gc=gc_collect,
+            tracemalloc_action=tracemalloc,
+            top_n=top,
+        )
+        return JSONResponse(status_code=200, content={"success": True, **report})
 
     # Serve static UI files at /web
     # The directory needs to exist to mount properly

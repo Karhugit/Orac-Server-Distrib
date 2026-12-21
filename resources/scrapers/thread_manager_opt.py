@@ -13,6 +13,7 @@ Usage:
         # Your scraper implementation
 """
 
+import atexit
 import threading
 import time
 from collections import defaultdict, deque
@@ -32,9 +33,31 @@ class GlobalScraperResourceManager:
         self._per_scraper_limits = {}
         
         # Global limits - adjust these based on your system
-        self.MAX_TOTAL_THREADS = 25  # Total threads across ALL scrapers
+        self.MAX_TOTAL_THREADS = 16  # Total threads across ALL scrapers
         self.MAX_PER_SCRAPER_THREADS = 5  # Max threads per individual scraper
-        self.MAX_CONCURRENT_REQUESTS = 20  # Max simultaneous network requests
+        self.MAX_CONCURRENT_REQUESTS = 16  # Max simultaneous network requests
+        self._shared_executor = None
+        self._shared_executor_max_workers = None
+
+    def get_shared_executor(self):
+        """Returns the single bounded shared ThreadPoolExecutor across all scrapers."""
+        with self._lock:
+            if self._shared_executor is None:
+                self._shared_executor = ThreadPoolExecutor(
+                    max_workers=self.MAX_TOTAL_THREADS,
+                    thread_name_prefix="scraper_pool"
+                )
+                self._shared_executor_max_workers = self.MAX_TOTAL_THREADS
+            return self._shared_executor
+
+    def shutdown(self, wait=False):
+        """Cleanly shuts down the shared scraper ThreadPoolExecutor."""
+        with self._lock:
+            executor = self._shared_executor
+            self._shared_executor = None
+            self._shared_executor_max_workers = None
+        if executor is not None:
+            executor.shutdown(wait=wait)
         
     def register_scraper(self, scraper_name):
         """Register a new scraper and get its resource allocation"""
@@ -78,12 +101,15 @@ class GlobalScraperResourceManager:
             return {
                 'active_scrapers': len(self._active_scrapers),
                 'active_requests': self._total_active_requests,
-                'scraper_limits': dict(self._per_scraper_limits)
+                'scraper_limits': dict(self._per_scraper_limits),
+                'shared_pool_active': self._shared_executor is not None,
+                'max_total_threads': self.MAX_TOTAL_THREADS,
             }
 
 
 # Global instance
 resource_manager = GlobalScraperResourceManager()
+atexit.register(resource_manager.shutdown, False)
 
 
 class OptimizedScraperThreadManager:
@@ -102,15 +128,8 @@ class OptimizedScraperThreadManager:
     
     @property
     def executor(self):
-        """Lazy thread pool creation"""
-        if self._executor is None:
-            with self._lock:
-                if self._executor is None:
-                    self._executor = ThreadPoolExecutor(
-                        max_workers=self.max_workers,
-                        thread_name_prefix=f"{self.scraper_name}"
-                    )
-        return self._executor
+        """Returns the shared global scraper thread pool."""
+        return resource_manager.get_shared_executor()
     
     def scrape_urls_optimized(self, urls, scraping_function, timeout=25):
         """Optimized URL scraping with resource management"""
@@ -173,10 +192,8 @@ class OptimizedScraperThreadManager:
         return results
     
     def shutdown(self):
-        """Clean shutdown of thread pool"""
-        if self._executor:
-            self._executor.shutdown(wait=True)
-            self._executor = None
+        """No-op: scrapers share the global resource_manager thread pool."""
+        return
 
 
 class ConcurrentScraperBase:
@@ -349,9 +366,14 @@ def get_resource_stats():
     return resource_manager.get_stats()
 
 
-def configure_global_limits(max_total_threads=25, max_per_scraper=5, max_concurrent_requests=20):
+def configure_global_limits(max_total_threads=16, max_per_scraper=5, max_concurrent_requests=16):
     """Configure global resource limits"""
     resource_manager.MAX_TOTAL_THREADS = max_total_threads
     resource_manager.MAX_PER_SCRAPER_THREADS = max_per_scraper
     resource_manager.MAX_CONCURRENT_REQUESTS = max_concurrent_requests
+    if (
+        resource_manager._shared_executor is not None
+        and resource_manager._shared_executor_max_workers != max_total_threads
+    ):
+        resource_manager.shutdown(wait=False)
     log(f"Updated global limits: {max_total_threads} total threads, {max_per_scraper} per scraper, {max_concurrent_requests} concurrent requests", LOGINFO)

@@ -424,8 +424,8 @@ def _sync_items_to_list_items(list_id, normalised_items, lists_db_path, movies_s
                 movie_data = {"ids": {"trakt": -tmdb_id, "tmdb": tmdb_id}, "title": f"Movie {tmdb_id}"}
             from resources.lib.trakt_list_sync import add_movie
             media_id = {"trakt": movie_data["ids"]["trakt"], "tmdb": tmdb_id}
-            with sqlite3.connect(movies_static_db_path, timeout=15) as s_conn, \
-                 sqlite3.connect(movies_dynamic_db_path, timeout=15) as d_conn:
+            with db_connect(movies_static_db_path, timeout=15) as s_conn, \
+                 db_connect(movies_dynamic_db_path, timeout=15) as d_conn:
                 s_cur = s_conn.cursor()
                 d_cur = d_conn.cursor()
                 add_movie(s_cur, d_cur, movie_data, media_id, tmdb_handler)
@@ -449,8 +449,8 @@ def _sync_items_to_list_items(list_id, normalised_items, lists_db_path, movies_s
                 show_data = {"ids": {"trakt": -tmdb_id, "tmdb": tmdb_id}, "title": f"Show {tmdb_id}"}
             from resources.lib.db_utils import add_tvshow
             media_id = {"trakt": show_data["ids"]["trakt"], "tmdb": tmdb_id}
-            with sqlite3.connect(tvshows_static_db_path, timeout=15) as s_conn, \
-                 sqlite3.connect(trakt_update_queue_path, timeout=15) as q_conn:
+            with db_connect(tvshows_static_db_path, timeout=15) as s_conn, \
+                 db_connect(trakt_update_queue_path, timeout=15) as q_conn:
                 s_cur = s_conn.cursor()
                 q_cur = q_conn.cursor()
                 add_tvshow(s_cur, None, q_cur, media_id, trakt_handler, tmdb_handler, show_data)

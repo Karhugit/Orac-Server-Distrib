@@ -219,19 +219,18 @@ async def sync_dropped_shows(trakt_handler, username, tvshows_static_db_path):
         cursor.execute("SELECT show_trakt_id FROM shows WHERE dropped = 1")
         db_dropped_ids = {row[0] for row in cursor.fetchall()}
 
-        # Step 3: Compare sets
+        # Step 3: Compare sets (additive only — never reset locally dropped shows
+        # because Trakt ignores /users/hidden/dropped for shows with 0 completed plays)
         to_mark_dropped = trakt_dropped_ids - db_dropped_ids
-        to_undrop = db_dropped_ids - trakt_dropped_ids
+        local_only_dropped = {tid for tid in db_dropped_ids if tid is not None} - trakt_dropped_ids
 
         # Step 4: Update DB
         if to_mark_dropped:
             cursor.executemany("UPDATE shows SET dropped = 1 WHERE show_trakt_id = ?", [(tid,) for tid in to_mark_dropped])
-        if to_undrop:
-            cursor.executemany("UPDATE shows SET dropped = 0 WHERE show_trakt_id = ?", [(tid,) for tid in to_undrop])
 
         conn.commit()
 
-        log(f"[Orac] Dropped shows updated: {len(to_mark_dropped)} marked dropped, {len(to_undrop)} reset", level=LOGINFO)
+        log(f"[Orac] Dropped shows updated: {len(to_mark_dropped)} marked dropped ({len(local_only_dropped)} local-only dropped preserved)", level=LOGINFO)
 
     except Exception as e:
         log(f"[Orac] Error during dropped show sync: {e}", level=LOGERROR)

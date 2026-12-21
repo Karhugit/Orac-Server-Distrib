@@ -2,6 +2,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGDEBUG
+from resources.lib.db_utils import _ClosingConnection
 
 class DatabaseManager:
     _instance = None
@@ -45,13 +46,14 @@ class DatabaseManager:
             raise ValueError(f"Database path not found for: {db_name_or_path}")
 
         try:
-            conn = sqlite3.connect(path, timeout=30.0) # Increased timeout
+            conn = sqlite3.connect(path, timeout=30.0, factory=_ClosingConnection) # Increased timeout
             
             # Application-wide optimizations
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 30000") # 30s busy timeout
+            conn.execute("PRAGMA cache_size = -2000")
             
             return conn
         except sqlite3.Error as e:

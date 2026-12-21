@@ -53,6 +53,7 @@ Usage
     worker.stop()
 """
 
+import gc
 import sqlite3
 import time
 from threading import Thread, Event
@@ -60,6 +61,7 @@ from threading import Thread, Event
 import requests
 
 from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGDEBUG, LOGWARNING
+from resources.lib.db_utils import db_connect
 
 
 # ---------------------------------------------------------------------------
@@ -186,64 +188,72 @@ class StaleEpisodeRefreshWorker:
         skipped = 0
         failed = 0
 
-        for ep in stale_episodes:
-            if self._stop_event.is_set():
-                log("[StaleEpisodeRefresh] Stop requested mid-pass; aborting.", level=LOGINFO)
-                break
+        try:
+            for ep in stale_episodes:
+                if self._stop_event.is_set():
+                    log("[StaleEpisodeRefresh] Stop requested mid-pass; aborting.", level=LOGINFO)
+                    break
 
-            show_tmdb_id  = ep["show_tmdb_id"]
-            season        = ep["season"]
-            episode_num   = ep["episode_number"]
-            ep_tmdb_id    = ep["tmdb_id"]
-            show_slug     = ep.get("slug")
-            show_trakt_id = ep.get("show_trakt_id")
+                show_tmdb_id  = ep["show_tmdb_id"]
+                season        = ep["season"]
+                episode_num   = ep["episode_number"]
+                ep_tmdb_id    = ep["tmdb_id"]
+                show_slug     = ep.get("slug")
+                show_trakt_id = ep.get("show_trakt_id")
 
-            try:
-                tmdb_data  = self._fetch_tmdb_episode(show_tmdb_id, season, episode_num)
-                trakt_data = self._fetch_trakt_episode(show_slug, show_trakt_id, season, episode_num)
+                try:
+                    tmdb_data  = self._fetch_tmdb_episode(show_tmdb_id, season, episode_num)
+                    trakt_data = self._fetch_trakt_episode(show_slug, show_trakt_id, season, episode_num)
 
-                td = tmdb_data or {}
-                tr = trakt_data or {}
-                has_tvmaze_gap = (
-                    not (td.get("runtime") or tr.get("runtime") or ep.get("runtime"))
-                    or not (td.get("vote_average") or tr.get("rating") or ep.get("rating"))
-                    or not (str(td.get("overview") or "").strip() or str(tr.get("overview") or "").strip() or str(ep.get("episode_overview") or "").strip())
-                    or not (str(td.get("name") or "").strip() or str(tr.get("title") or "").strip() or str(ep.get("episode_title") or "").strip())
-                    or not (td.get("air_date") or tr.get("first_aired") or tr.get("effective_release_date") or ep.get("air_date"))
-                    or not (td.get("still_path") or ep.get("episode_thumbnail_path"))
-                )
-                tvmaze_data = self._fetch_tvmaze_episode(ep) if has_tvmaze_gap else None
+                    td = tmdb_data or {}
+                    tr = trakt_data or {}
+                    has_tvmaze_gap = (
+                        not (td.get("runtime") or tr.get("runtime") or ep.get("runtime"))
+                        or not (td.get("vote_average") or tr.get("rating") or ep.get("rating"))
+                        or not (str(td.get("overview") or "").strip() or str(tr.get("overview") or "").strip() or str(ep.get("episode_overview") or "").strip())
+                        or not (str(td.get("name") or "").strip() or str(tr.get("title") or "").strip() or str(ep.get("episode_title") or "").strip())
+                        or not (td.get("air_date") or tr.get("first_aired") or tr.get("effective_release_date") or ep.get("air_date"))
+                        or not (td.get("still_path") or ep.get("episode_thumbnail_path"))
+                    )
+                    tvmaze_data = self._fetch_tvmaze_episode(ep) if has_tvmaze_gap else None
 
-                if not tmdb_data and not trakt_data and not tvmaze_data:
-                    skipped += 1
-                    continue
+                    if not tmdb_data and not trakt_data and not tvmaze_data:
+                        skipped += 1
+                        continue
 
-                tvmaze_filled: list[str] = []
-                if self._update_episode(
-                    ep_tmdb_id,
-                    ep,
-                    td,
-                    tr,
-                    show_tmdb_id,
-                    tvmaze_data=tvmaze_data or {},
-                    tvmaze_filled_out=tvmaze_filled,
-                ):
-                    refreshed += 1
-                    if tvmaze_filled:
-                        tvmaze_enriched += 1
-                else:
+                    tvmaze_filled: list[str] = []
+                    if self._update_episode(
+                        ep_tmdb_id,
+                        ep,
+                        td,
+                        tr,
+                        show_tmdb_id,
+                        tvmaze_data=tvmaze_data or {},
+                        tvmaze_filled_out=tvmaze_filled,
+                    ):
+                        refreshed += 1
+                        if tvmaze_filled:
+                            tvmaze_enriched += 1
+                    else:
+                        failed += 1
+
+                    # Small throttle so we don't hammer APIs if the batch is large.
+                    time.sleep(0.25)
+
+                except Exception as exc:
+                    log(
+                        f"[StaleEpisodeRefresh] Error refreshing S{season}E{episode_num} "
+                        f"(show_tmdb={show_tmdb_id}): {exc}",
+                        level=LOGERROR,
+                    )
                     failed += 1
-
-                # Small throttle so we don't hammer APIs if the batch is large.
-                time.sleep(0.25)
-
-            except Exception as exc:
-                log(
-                    f"[StaleEpisodeRefresh] Error refreshing S{season}E{episode_num} "
-                    f"(show_tmdb={show_tmdb_id}): {exc}",
-                    level=LOGERROR,
-                )
-                failed += 1
+        finally:
+            if self.tvmaze and hasattr(self.tvmaze, "clear_cache"):
+                try:
+                    self.tvmaze.clear_cache()
+                except Exception:
+                    pass
+            gc.collect()
 
         elapsed = time.time() - start_time
         log(
@@ -262,7 +272,7 @@ class StaleEpisodeRefreshWorker:
         if they do not already exist. Additive migrations — safe on existing DBs.
         """
         try:
-            with sqlite3.connect(self.db_path, timeout=15) as conn:
+            with db_connect(self.db_path, timeout=15) as conn:
                 try:
                     conn.execute(
                         "ALTER TABLE episodes ADD COLUMN metadata_refreshed_at INTEGER DEFAULT 0"
@@ -294,7 +304,7 @@ class StaleEpisodeRefreshWorker:
         """
         cooldown = 7 * 86400   # 7 days in seconds
         try:
-            with sqlite3.connect(self.db_path, timeout=15) as conn:
+            with db_connect(self.db_path, timeout=15) as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
                 cursor.execute(
@@ -608,7 +618,7 @@ class StaleEpisodeRefreshWorker:
                 level=LOGDEBUG,
             )
             try:
-                with sqlite3.connect(self.db_path, timeout=15) as conn:
+                with db_connect(self.db_path, timeout=15) as conn:
                     conn.execute(
                         "UPDATE episodes SET metadata_refreshed_at = unixepoch() WHERE tmdb_id = ?",
                         (ep_tmdb_id,),
@@ -619,7 +629,7 @@ class StaleEpisodeRefreshWorker:
             return True  # not an error — sources just don't have it yet
 
         try:
-            with sqlite3.connect(self.db_path, timeout=15) as conn:
+            with db_connect(self.db_path, timeout=15) as conn:
                 conn.execute(
                     """
                     UPDATE episodes

@@ -3,6 +3,7 @@ import sqlite3
 import json
 from resources.lib.log_utils import log, LOGERROR, LOGDEBUG, LOGINFO, LOGWARNING
 from resources.lib.database_manager import DatabaseManager
+from resources.lib.db_utils import db_connect
 from datetime import datetime, timedelta
 import re
 
@@ -12,7 +13,7 @@ NEXT_EPISODES_LIST_ID = 'orac|next_episodes'
 def add_internal_index(params, db_path):
     """Add or update an internal index in the database."""
     try:
-        with sqlite3.connect(db_path, timeout=10.0) as conn:
+        with db_connect(db_path, timeout=10.0) as conn:
             cursor = conn.cursor()
             original_label = params.get('original_label')
             label = params.get('label')
@@ -44,7 +45,7 @@ def add_internal_index(params, db_path):
 def del_internal_index(params, db_path):
     """Delete an internal index from the database."""
     try:
-        with sqlite3.connect(db_path, timeout=10.0) as conn:
+        with db_connect(db_path, timeout=10.0) as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 DELETE FROM internal_indexes
@@ -64,7 +65,7 @@ def del_internal_index(params, db_path):
 def get_internal_indexes(db_path, media_type=None):
     """Get all internal indexes for a specific media type, or all if media_type is None."""
     try:
-        with sqlite3.connect(db_path, timeout=10.0) as conn:
+        with db_connect(db_path, timeout=10.0) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             if media_type:
@@ -171,7 +172,7 @@ def get_internal_index_contents(
     
     try:
         # First, get the index parameters
-        with sqlite3.connect(db_path, timeout=10.0) as conn:
+        with db_connect(db_path, timeout=10.0) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("""
@@ -334,7 +335,7 @@ def get_internal_index_contents(
         release_date_lte = parse_date_offset(release_date_lte_param)
         
         # Query static DB
-        with sqlite3.connect(static_db, timeout=10.0) as conn:
+        with db_connect(static_db, timeout=10.0) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute(f"ATTACH DATABASE '{dynamic_db}' AS dynamic")
@@ -750,7 +751,7 @@ def get_available_languages(db_path):
     Currently queries the movies table as it contains the 'language' column.
     """
     try:
-        with sqlite3.connect(db_path, timeout=10.0) as conn:
+        with db_connect(db_path, timeout=10.0) as conn:
             cursor = conn.cursor()
             # Check if movies table exists just in case
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='movies'")

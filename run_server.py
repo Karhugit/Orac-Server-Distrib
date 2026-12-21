@@ -1,6 +1,9 @@
 from pathlib import Path
 import sys
 import os
+if os.environ.get("ORAC_TRACEMALLOC", "").strip() in ("1", "true", "yes"):
+    import tracemalloc
+    tracemalloc.start(5)
 import importlib
 import time
 

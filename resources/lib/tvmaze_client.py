@@ -20,11 +20,15 @@ from typing import Any
 import requests
 
 from resources.lib.log_utils import log, LOGDEBUG, LOGINFO, LOGWARNING
+from resources.lib.db_utils import db_connect
 
 TVMAZE_API_BASE = "https://api.tvmaze.com"
 _RATE_LIMIT_MAX_REQUESTS = 18
 _RATE_LIMIT_WINDOW_SECONDS = 10.0
 _CACHE_TTL_SECONDS = 3600.0
+_MAX_ID_CACHE_ENTRIES = 500
+_MAX_EPISODES_CACHE_ENTRIES = 100
+_MAX_CACHED_EPISODES_PER_SHOW = 500
 _RE_BR_OR_P = re.compile(r"</p>\s*<p[^>]*>|<br\s*/?>", re.IGNORECASE)
 _RE_HTML_TAGS = re.compile(r"<[^>]+>")
 _RE_WHITESPACE = re.compile(r"\s+")
@@ -72,6 +76,24 @@ class TVMazeClient:
         self._cache_lock = threading.Lock()
         self._id_cache: dict[tuple, tuple[float, int | None]] = {}
         self._episodes_cache: dict[int, tuple[float, dict[tuple[int, int], dict]]] = {}
+
+    def _prune_cache(self, cache_dict: dict, max_entries: int, now: float) -> None:
+        """Evicts expired entries and trims oldest items (caller must hold self._cache_lock)."""
+        expired_keys = [k for k, (ts, _) in cache_dict.items() if (now - ts) >= self.cache_ttl]
+        for k in expired_keys:
+            cache_dict.pop(k, None)
+        while len(cache_dict) >= max_entries:
+            oldest_key = min(cache_dict.items(), key=lambda item: item[1][0])[0]
+            cache_dict.pop(oldest_key, None)
+
+    def clear_cache(self) -> dict[str, int]:
+        """Clears in-memory ID and episode caches to release RAM after batch jobs."""
+        with self._cache_lock:
+            id_count = len(self._id_cache)
+            ep_count = len(self._episodes_cache)
+            self._id_cache.clear()
+            self._episodes_cache.clear()
+        return {"id_cache_cleared": id_count, "episodes_cache_cleared": ep_count}
 
     def _wait_for_rate_limit(self) -> None:
         """Enforces <= 18 requests per rolling 10-second window (TVMaze allows 20/10s)."""
@@ -210,7 +232,9 @@ class TVMazeClient:
             )
 
         with self._cache_lock:
-            self._id_cache[cache_key] = (time.monotonic(), resolved_id)
+            now_ts = time.monotonic()
+            self._prune_cache(self._id_cache, _MAX_ID_CACHE_ENTRIES, now_ts)
+            self._id_cache[cache_key] = (now_ts, resolved_id)
 
         return resolved_id
 
@@ -273,10 +297,18 @@ class TVMazeClient:
                 "episode_thumbnail_path": thumb_url,
             }
 
-        with self._cache_lock:
-            self._episodes_cache[tvmaze_id] = (time.monotonic(), episodes_map)
-
-        log(f"[TVMaze] Fetched {len(episodes_map)} episode(s) for tvmaze_id={tvmaze_id}.", level=LOGDEBUG)
+        if len(episodes_map) <= _MAX_CACHED_EPISODES_PER_SHOW:
+            with self._cache_lock:
+                now_ts = time.monotonic()
+                self._prune_cache(self._episodes_cache, _MAX_EPISODES_CACHE_ENTRIES, now_ts)
+                self._episodes_cache[tvmaze_id] = (now_ts, episodes_map)
+            log(f"[TVMaze] Fetched {len(episodes_map)} episode(s) for tvmaze_id={tvmaze_id}.", level=LOGDEBUG)
+        else:
+            log(
+                f"[TVMaze] Fetched {len(episodes_map)} episode(s) for tvmaze_id={tvmaze_id} "
+                f"(exceeds {_MAX_CACHED_EPISODES_PER_SHOW}; not cached in RAM).",
+                level=LOGDEBUG,
+            )
         return episodes_map
 
     def _persist_show_tvmaze_id(self, db_path: str, show_tmdb_id: int, tvmaze_id: int) -> None:
@@ -284,7 +316,7 @@ class TVMazeClient:
         if not db_path or not show_tmdb_id:
             return
         try:
-            with sqlite3.connect(db_path, timeout=15) as conn:
+            with db_connect(db_path, timeout=15) as conn:
                 conn.execute(
                     "UPDATE shows SET tvmaze_id = ? WHERE show_tmdb_id = ?",
                     (int(tvmaze_id), int(show_tmdb_id)),
@@ -466,7 +498,7 @@ class TVMazeClient:
 
         if db_path and db_updates:
             try:
-                with sqlite3.connect(db_path, timeout=15) as conn:
+                with db_connect(db_path, timeout=15) as conn:
                     conn.executemany(
                         """
                         UPDATE episodes
