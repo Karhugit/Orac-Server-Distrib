@@ -627,6 +627,10 @@ class TMDbAPI:
         """Fetches recommendations for a specific movie or TV show."""
         return self._get(f"/{media_type}/{media_id}/recommendations", params={"page": page})
 
+    def get_similar(self, media_type, media_id, page=1):
+        """Fetches similar movies or TV shows for a specific item."""
+        return self._get(f"/{media_type}/{media_id}/similar", params={"page": page})
+
     def add_to_watchlist(self, account_id, session_id, media_type, media_id):
         """Adds an item to the TMDB watchlist."""
         path = f"/account/{account_id}/watchlist"

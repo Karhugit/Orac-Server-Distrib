@@ -16,7 +16,7 @@ from resources.lib.debrid_resolver import (
     check_cloud_transfer_status,
     VIDEO_EXTENSIONS,
 )
-from resources.lib.media_inspector import inspect_media_file
+from resources.lib.media_inspector import inspect_media_file, normalize_video_dimensions
 from resources.lib.local_folders_handler import is_path_on_platter_slot
 
 
@@ -1051,6 +1051,11 @@ class DownloadManager:
         """Inserts the downloaded file into local_media_library immediately and triggers a watcher refresh."""
         try:
             media_info = inspect_media_file(dest_path) or {}
+            norm_w, norm_h, norm_q = normalize_video_dimensions(
+                media_info.get("width", 0),
+                media_info.get("height", 0),
+                media_info.get("quality") or job.get("quality") or "",
+            )
             mtime = os.path.getmtime(dest_path)
             mtype = "movie" if job.get("media_type") == "movie" else "show"
             slot = str(job.get("folder_slot") or "1")
@@ -1084,9 +1089,9 @@ class DownloadManager:
                         trakt_int,
                         media_info.get("video_codec", ""),
                         media_info.get("audio_codec", ""),
-                        media_info.get("resolution", ""),
-                        media_info.get("width", 0),
-                        media_info.get("height", 0),
+                        norm_q or "SD",
+                        norm_w,
+                        norm_h,
                         time.time(),
                     ),
                 )

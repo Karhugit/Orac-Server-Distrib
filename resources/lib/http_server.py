@@ -1134,6 +1134,36 @@ def app_factory(
         result = await get_recommendations_async(user, app.state.movies_dynamic_db_path, app.state.movies_static_db_path, app.state.tmdb_handler)
         return JSONResponse(status_code=200, content=result)
 
+    @app.get("/recommendations/item")
+    async def rec_item(request: Request):
+        query = parse_qs_fastapi(request)
+        media_type = query.get("media_type", ["movie"])[0]
+        tmdb_id_raw = query.get("tmdb_id", [None])[0]
+        if not tmdb_id_raw:
+            return JSONResponse(status_code=400, content={"error": "Missing tmdb_id"})
+        try:
+            tmdb_id = int(tmdb_id_raw)
+        except (ValueError, TypeError):
+            return JSONResponse(status_code=400, content={"error": "Invalid tmdb_id"})
+        try:
+            page = max(1, int(query.get("page", ["1"])[0]))
+        except (ValueError, TypeError):
+            page = 1
+        exclude_watched = str(query.get("exclude_watched", ["true"])[0]).strip().lower() not in ("false", "0", "no")
+        from resources.lib.recommendations_handler import get_item_recommendations_async
+        result = await get_item_recommendations_async(
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            movies_dynamic_db_path=app.state.movies_dynamic_db_path,
+            movies_static_db_path=app.state.movies_static_db_path,
+            tvshows_dynamic_db_path=app.state.tvshows_dynamic_db_path,
+            tvshows_static_db_path=app.state.tvshows_static_db_path,
+            tmdb_handler=app.state.tmdb_handler,
+            page=page,
+            exclude_watched=exclude_watched,
+        )
+        return JSONResponse(status_code=200, content=result)
+
     @app.get("/collections/movies")
     async def collections_movies(request: Request):
         query = parse_qs_fastapi(request)
@@ -2077,10 +2107,15 @@ def app_factory(
                 punchplay_post,
             )
 
-            resp = punchplay_post(PUNCHPLAY_DEVICE_CODE_URL, json_body={
-                "client_id": PUNCHPLAY_CLIENT_ID,
-                "scope": PUNCHPLAY_SCOPES
-            }, timeout=15)
+            resp = await asyncio.to_thread(
+                punchplay_post,
+                PUNCHPLAY_DEVICE_CODE_URL,
+                json_body={
+                    "client_id": PUNCHPLAY_CLIENT_ID,
+                    "scope": PUNCHPLAY_SCOPES
+                },
+                timeout=15,
+            )
 
             if resp.status_code != 200:
                 err_text = resp.text.strip()
@@ -2098,6 +2133,8 @@ def app_factory(
                 app.state._punchplay_device_codes = {}
             if user_code:
                 app.state._punchplay_device_codes[user_code] = device_code
+                while len(app.state._punchplay_device_codes) > 20:
+                    app.state._punchplay_device_codes.pop(next(iter(app.state._punchplay_device_codes)))
 
             return JSONResponse(status_code=200, content={
                 "success": True,
@@ -2134,66 +2171,118 @@ def app_factory(
             if not device_code:
                 return JSONResponse(status_code=400, content={"success": False, "error": "Missing device code"})
 
-            resp = punchplay_post(PUNCHPLAY_DEVICE_TOKEN_URL, json_body={
-                "client_id": PUNCHPLAY_CLIENT_ID,
-                "device_code": device_code,
-                "device_name": "Orac Server",
-                "device_id": "orac-server"
-            }, timeout=15)
+            if not hasattr(app.state, "_punchplay_check_locks"):
+                app.state._punchplay_check_locks = {}
+            if not hasattr(app.state, "_punchplay_completed_codes"):
+                app.state._punchplay_completed_codes = {}
 
-            if resp.status_code == 200:
-                token_data = resp.json()
-                access_token = token_data.get("access_token")
-                refresh_token = token_data.get("refresh_token") or ""
-                expires_in = token_data.get("expires_in", 3600)
-                expires_at = _time.time() + expires_in
-                username = token_data.get("username") or "punchplay_user"
+            # Prune expired completed-code records (> 120s)
+            now_ts = _time.time()
+            stale_completed = [
+                k for k, (ts, _) in app.state._punchplay_completed_codes.items()
+                if (now_ts - ts) > 120
+            ]
+            for k in stale_completed:
+                app.state._punchplay_completed_codes.pop(k, None)
 
-                # Fetch /me for canonical username if not in token response
-                if not token_data.get("username"):
-                    try:
-                        me_resp = punchplay_get(PUNCHPLAY_ME_URL, token=access_token, timeout=10)
-                        if me_resp.status_code == 200:
-                            me_data = me_resp.json()
-                            username = me_data.get("username") or me_data.get("name") or "punchplay_user"
-                    except Exception:
-                        pass
+            if device_code not in app.state._punchplay_check_locks:
+                while len(app.state._punchplay_check_locks) > 20:
+                    oldest_key = next(iter(app.state._punchplay_check_locks))
+                    if oldest_key == device_code or app.state._punchplay_check_locks[oldest_key].locked():
+                        break
+                    app.state._punchplay_check_locks.pop(oldest_key, None)
+                app.state._punchplay_check_locks[device_code] = asyncio.Lock()
 
-                success = update_config_values({
-                    "punchplay.user": username,
-                    "punchplay.token": access_token,
-                    "punchplay.refresh_token": refresh_token,
-                    "punchplay.expires_at": str(expires_at),
-                    "punchplay.client": PUNCHPLAY_CLIENT_ID
-                }, app.state.config_db_path)
+            code_lock = app.state._punchplay_check_locks[device_code]
+            async with code_lock:
+                completed_entry = app.state._punchplay_completed_codes.get(device_code)
+                if completed_entry and (_time.time() - completed_entry[0]) <= 120:
+                    return JSONResponse(status_code=200, content={"success": True, "username": completed_entry[1]})
 
-                if hasattr(app.state, "_punchplay_device_codes") and user_code in app.state._punchplay_device_codes:
-                    del app.state._punchplay_device_codes[user_code]
+                resp = await asyncio.to_thread(
+                    punchplay_post,
+                    PUNCHPLAY_DEVICE_TOKEN_URL,
+                    json_body={
+                        "client_id": PUNCHPLAY_CLIENT_ID,
+                        "device_code": device_code,
+                        "device_name": "Orac Server",
+                        "device_id": "orac-server"
+                    },
+                    timeout=15,
+                    max_retries=1,
+                )
 
-                if success:
-                    log(f"[PunchPlay] Successfully authorised as user: {username}", level=LOGINFO)
-                    return JSONResponse(status_code=200, content={"success": True, "username": username})
+                if resp.status_code == 200:
+                    token_data = resp.json()
+                    access_token = token_data.get("access_token")
+                    refresh_token = token_data.get("refresh_token") or ""
+                    expires_in = token_data.get("expires_in", 3600)
+                    expires_at = _time.time() + expires_in
+                    username = token_data.get("username") or "punchplay_user"
+
+                    # Fetch /me for canonical username if not in token response
+                    if not token_data.get("username"):
+                        try:
+                            me_resp = await asyncio.to_thread(
+                                punchplay_get,
+                                PUNCHPLAY_ME_URL,
+                                token=access_token,
+                                timeout=10,
+                            )
+                            if me_resp.status_code == 200:
+                                me_data = me_resp.json()
+                                username = me_data.get("username") or me_data.get("name") or "punchplay_user"
+                        except Exception:
+                            pass
+
+                    success = await asyncio.to_thread(
+                        update_config_values,
+                        {
+                            "punchplay.user": username,
+                            "punchplay.token": access_token,
+                            "punchplay.refresh_token": refresh_token,
+                            "punchplay.expires_at": str(expires_at),
+                            "punchplay.client": PUNCHPLAY_CLIENT_ID
+                        },
+                        app.state.config_db_path,
+                    )
+
+                    if hasattr(app.state, "_punchplay_device_codes") and user_code in app.state._punchplay_device_codes:
+                        del app.state._punchplay_device_codes[user_code]
+
+                    if success:
+                        app.state._punchplay_completed_codes[device_code] = (_time.time(), username)
+                        log(f"[PunchPlay] Successfully authorised as user: {username}", level=LOGINFO)
+                        return JSONResponse(status_code=200, content={"success": True, "username": username})
+                    else:
+                        return JSONResponse(status_code=500, content={"success": False, "error": "Failed to save PunchPlay tokens in config database"})
+
+                err_data = {}
+                try:
+                    err_data = resp.json()
+                except Exception:
+                    pass
+
+                err = str(err_data.get("error") or "").strip().lower()
+                err_msg = str(err_data.get("message") or "").strip()
+                if err == "authorization_pending":
+                    return JSONResponse(status_code=200, content={"success": False, "status": "pending", "error": "Approval pending"})
+                elif err == "slow_down":
+                    return JSONResponse(status_code=200, content={"success": False, "status": "slow_down", "error": "Polling too fast", "interval": 10})
+                elif err in ("expired_token", "expired_device_code") or "expired" in err or "expired" in err_msg.lower():
+                    if hasattr(app.state, "_punchplay_device_codes") and user_code in app.state._punchplay_device_codes:
+                        del app.state._punchplay_device_codes[user_code]
+                    log("[PunchPlay] Device code expired during auth check", level=LOGWARNING)
+                    return JSONResponse(status_code=200, content={"success": False, "status": "expired", "error": err_msg or "Device code expired. Please try again."})
+                elif err == "access_denied":
+                    if hasattr(app.state, "_punchplay_device_codes") and user_code in app.state._punchplay_device_codes:
+                        del app.state._punchplay_device_codes[user_code]
+                    log("[PunchPlay] Authorization denied by user", level=LOGWARNING)
+                    return JSONResponse(status_code=200, content={"success": False, "status": "denied", "error": err_msg or "Authorization denied on PunchPlay."})
                 else:
-                    return JSONResponse(status_code=500, content={"success": False, "error": "Failed to save PunchPlay tokens in config database"})
-
-            err_data = {}
-            try:
-                err_data = resp.json()
-            except Exception:
-                pass
-
-            err = err_data.get("error", "")
-            if err == "authorization_pending":
-                return JSONResponse(status_code=200, content={"success": False, "status": "pending", "error": "Approval pending"})
-            elif err == "slow_down":
-                return JSONResponse(status_code=200, content={"success": False, "status": "slow_down", "error": "Polling too fast", "interval": 10})
-            elif err == "expired_token":
-                log("[PunchPlay] Device code expired during auth check", level=LOGWARNING)
-                return JSONResponse(status_code=200, content={"success": False, "status": "expired", "error": "Device code expired. Please try again."})
-            else:
-                err_msg = err_data.get("message") or err or f"HTTP {resp.status_code}: {resp.text.strip()}"
-                log(f"[PunchPlay] Error checking auth ({resp.status_code}): {err_msg}", level=LOGERROR)
-                return JSONResponse(status_code=200, content={"success": False, "status": "error", "error": err_msg})
+                    display_msg = err_msg or err or f"HTTP {resp.status_code}: {resp.text.strip()}"
+                    log(f"[PunchPlay] Error checking auth ({resp.status_code}): {display_msg}", level=LOGERROR)
+                    return JSONResponse(status_code=200, content={"success": False, "status": "error", "error": display_msg})
 
         except Exception as e:
             log(f"Error checking PunchPlay authentication: {e}", level=LOGERROR)
@@ -2212,20 +2301,34 @@ def app_factory(
 
             if token and token != "empty_setting":
                 try:
-                    punchplay_post(PUNCHPLAY_REVOKE_URL, json_body={
-                        "client_id": PUNCHPLAY_CLIENT_ID,
-                        "token": token
-                    }, timeout=10)
+                    await asyncio.to_thread(
+                        punchplay_post,
+                        PUNCHPLAY_REVOKE_URL,
+                        json_body={
+                            "client_id": PUNCHPLAY_CLIENT_ID,
+                            "token": token
+                        },
+                        timeout=10,
+                    )
                 except Exception as e_rev:
                     log(f"[PunchPlay] Revoke endpoint error (ignored): {e_rev}", level=LOGDEBUG)
 
-            success = update_config_values({
-                "punchplay.user": "empty_setting",
-                "punchplay.token": "empty_setting",
-                "punchplay.refresh_token": "empty_setting",
-                "punchplay.expires_at": "empty_setting",
-                "punchplay.client": "empty_setting"
-            }, app.state.config_db_path)
+            if hasattr(app.state, "_punchplay_completed_codes"):
+                app.state._punchplay_completed_codes.clear()
+            if hasattr(app.state, "_punchplay_device_codes"):
+                app.state._punchplay_device_codes.clear()
+
+            success = await asyncio.to_thread(
+                update_config_values,
+                {
+                    "punchplay.user": "empty_setting",
+                    "punchplay.token": "empty_setting",
+                    "punchplay.refresh_token": "empty_setting",
+                    "punchplay.expires_at": "empty_setting",
+                    "punchplay.client": "empty_setting"
+                },
+                app.state.config_db_path,
+            )
 
             if success:
                 log("[PunchPlay] Successfully revoked PunchPlay authorisation", level=LOGINFO)

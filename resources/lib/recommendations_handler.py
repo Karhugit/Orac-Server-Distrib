@@ -490,3 +490,192 @@ def clear_user_cache(user):
     if _engine_instance and user in _engine_instance.cache:
         del _engine_instance.cache[user]
         log(f"[DiscoveryEngine] Cleared recommendations cache for {user}", level=LOGINFO)
+
+
+def _get_excluded_tmdb_ids(
+    tmdb_type,
+    seed_tmdb_id,
+    movies_dynamic_db_path=None,
+    tvshows_dynamic_db_path=None,
+    tvshows_static_db_path=None,
+):
+    """Collects TMDb IDs to exclude from item recommendations (seed + watched/watching/dropped)."""
+    excluded = {int(seed_tmdb_id)}
+
+    if tmdb_type == "movie":
+        if movies_dynamic_db_path:
+            try:
+                with db_connect(movies_dynamic_db_path) as conn:
+                    rows = conn.execute(
+                        "SELECT tmdb_id FROM movie_status WHERE (watched > 0 OR watched_status > 0) AND tmdb_id IS NOT NULL"
+                    ).fetchall()
+                    for row in rows:
+                        try:
+                            excluded.add(int(row[0]))
+                        except (ValueError, TypeError):
+                            pass
+            except Exception as exc:
+                log(f"[DiscoveryEngine] Error reading watched movies for exclusions: {exc}", level=LOGWARNING)
+    else:
+        if tvshows_dynamic_db_path:
+            try:
+                with db_connect(tvshows_dynamic_db_path) as conn:
+                    try:
+                        rows = conn.execute(
+                            "SELECT show_tmdb_id FROM user_show_sync WHERE watched_status > 0 AND show_tmdb_id IS NOT NULL"
+                        ).fetchall()
+                        for row in rows:
+                            try:
+                                excluded.add(int(row[0]))
+                            except (ValueError, TypeError):
+                                pass
+                    except Exception:
+                        pass
+                    try:
+                        rows = conn.execute(
+                            "SELECT DISTINCT show_tmdb_id FROM watched_history WHERE is_watched = 1 AND show_tmdb_id IS NOT NULL"
+                        ).fetchall()
+                        for row in rows:
+                            try:
+                                excluded.add(int(row[0]))
+                            except (ValueError, TypeError):
+                                pass
+                    except Exception:
+                        pass
+            except Exception as exc:
+                log(f"[DiscoveryEngine] Error reading watched shows for exclusions: {exc}", level=LOGWARNING)
+
+        if tvshows_static_db_path:
+            try:
+                with db_connect(tvshows_static_db_path) as conn:
+                    rows = conn.execute(
+                        "SELECT show_tmdb_id FROM shows WHERE dropped = 1 AND show_tmdb_id IS NOT NULL"
+                    ).fetchall()
+                    for row in rows:
+                        try:
+                            excluded.add(int(row[0]))
+                        except (ValueError, TypeError):
+                            pass
+            except Exception:
+                pass
+
+    return excluded
+
+
+async def get_item_recommendations_async(
+    media_type,
+    tmdb_id,
+    movies_dynamic_db_path,
+    movies_static_db_path,
+    tvshows_dynamic_db_path,
+    tvshows_static_db_path,
+    tmdb_handler,
+    page=1,
+    exclude_watched=True,
+):
+    """Fetches TMDb recommendations (with /similar fallback) for a specific movie or TV show."""
+    raw_mt = str(media_type or "movie").strip().lower()
+    tmdb_type = "movie" if raw_mt == "movie" else "tv"
+    out_media_type = "movie" if tmdb_type == "movie" else "tvshow"
+    seed_id = int(tmdb_id)
+    page = max(1, int(page or 1))
+
+    if exclude_watched:
+        excluded_ids = await asyncio.to_thread(
+            _get_excluded_tmdb_ids,
+            tmdb_type,
+            seed_id,
+            movies_dynamic_db_path,
+            tvshows_dynamic_db_path,
+            tvshows_static_db_path,
+        )
+    else:
+        excluded_ids = {seed_id}
+
+    if not tmdb_handler:
+        return {
+            "items": [],
+            "media_type": out_media_type,
+            "tmdb_id": seed_id,
+            "page": page,
+            "total_pages": 1,
+            "has_more": False,
+        }
+
+    rec_resp = await asyncio.to_thread(tmdb_handler.get_recommendations, tmdb_type, seed_id, page)
+    rec_results = list((rec_resp or {}).get("results") or [])
+    try:
+        total_pages = max(1, int((rec_resp or {}).get("total_pages") or 1))
+    except (ValueError, TypeError):
+        total_pages = 1
+
+    filtered = []
+    seen_ids = set()
+    for item in rec_results:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id") or item.get("tmdb_id")
+        try:
+            item_id = int(raw_id)
+        except (ValueError, TypeError):
+            continue
+        if item_id in excluded_ids or item_id in seen_ids:
+            continue
+        seen_ids.add(item_id)
+        filtered.append(item)
+
+    if page == 1 and len(filtered) < 6 and hasattr(tmdb_handler, "get_similar"):
+        sim_resp = await asyncio.to_thread(tmdb_handler.get_similar, tmdb_type, seed_id, 1)
+        for item in list((sim_resp or {}).get("results") or []):
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id") or item.get("tmdb_id")
+            try:
+                item_id = int(raw_id)
+            except (ValueError, TypeError):
+                continue
+            if item_id in excluded_ids or item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+            filtered.append(item)
+
+    if tmdb_type == "movie" and movies_static_db_path and filtered:
+        movie_ids = []
+        for item in filtered:
+            try:
+                movie_ids.append(int(item.get("id") or item.get("tmdb_id")))
+            except (ValueError, TypeError):
+                pass
+        if movie_ids:
+            try:
+                placeholders = ",".join("?" for _ in movie_ids)
+                with db_connect(movies_static_db_path) as conn:
+                    rows = conn.execute(
+                        f"SELECT tmdb_id, runtime FROM movies WHERE tmdb_id IN ({placeholders}) AND runtime > 0",
+                        movie_ids,
+                    ).fetchall()
+                    runtime_map = {int(r[0]): int(r[1]) for r in rows}
+                for item in filtered:
+                    try:
+                        mid = int(item.get("id") or item.get("tmdb_id"))
+                        if mid in runtime_map and not item.get("runtime"):
+                            item["runtime"] = runtime_map[mid]
+                    except (ValueError, TypeError):
+                        pass
+            except Exception as exc:
+                log(f"[DiscoveryEngine] Error hydrating movie runtimes for item recs: {exc}", level=LOGWARNING)
+
+    from resources.lib.formatting_utils import format_movie, format_tvshow
+    if tmdb_type == "movie":
+        formatted_items = [format_movie(item, tmdb_handler, media_type="movie") for item in filtered]
+    else:
+        formatted_items = [format_tvshow(item, tmdb_handler, media_type="tvshow") for item in filtered]
+
+    return {
+        "items": formatted_items,
+        "media_type": out_media_type,
+        "tmdb_id": seed_id,
+        "page": page,
+        "total_pages": total_pages,
+        "has_more": page < total_pages,
+    }

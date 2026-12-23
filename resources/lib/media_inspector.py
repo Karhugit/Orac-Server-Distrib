@@ -397,6 +397,86 @@ def parse_filename_media_info(file_path: str) -> Dict[str, Any]:
     }
 
 
+def normalize_video_dimensions(width: Any, height: Any, quality: str = "") -> tuple:
+    """
+    Validates probed video dimensions, fills missing width/height from the
+    other dimension or quality label, and returns (width, height, quality).
+    Discards bogus container probe values outside 160..8192 x 120..4320.
+    """
+    try:
+        w = int(width or 0)
+    except (ValueError, TypeError):
+        w = 0
+    try:
+        h = int(height or 0)
+    except (ValueError, TypeError):
+        h = 0
+
+    if not (160 <= w <= 8192):
+        w = 0
+    if not (120 <= h <= 4320):
+        h = 0
+
+    if w == 0 and h > 0:
+        if h >= 1800:
+            w = 3840
+        elif h >= 900:
+            w = 1920
+        elif h >= 600:
+            w = 1280
+        else:
+            w = 720
+    elif h == 0 and w > 0:
+        if w >= 3000:
+            h = 2160
+        elif w >= 1600:
+            h = 1080
+        elif w >= 1100:
+            h = 720
+        else:
+            h = 480
+
+    q_norm = str(quality or "").strip().upper()
+    if w == 0 and h == 0:
+        if q_norm in ("4K", "2160P", "UHD"):
+            w, h = 3840, 2160
+        elif q_norm in ("1080P", "1080I", "FHD"):
+            w, h = 1920, 1080
+        elif q_norm in ("720P", "HD"):
+            w, h = 1280, 720
+        elif q_norm in ("SD", "480P", "576P"):
+            w, h = 720, 480
+
+    if w >= 3000 or h >= 1800:
+        derived_q = "4K"
+    elif w >= 1600 or h >= 900:
+        derived_q = "1080p"
+    elif w >= 1100 or h >= 600:
+        derived_q = "720p"
+    elif w > 0 or h > 0:
+        derived_q = "SD"
+    else:
+        derived_q = ""
+
+    if q_norm in ("4K", "2160P", "UHD"):
+        canonical_q = "4K"
+    elif q_norm in ("1080P", "1080I", "FHD"):
+        canonical_q = "1080p"
+    elif q_norm in ("720P", "HD"):
+        canonical_q = "720p"
+    elif q_norm in ("SD", "480P", "576P"):
+        canonical_q = "SD"
+    else:
+        canonical_q = ""
+
+    if not canonical_q or (canonical_q == "SD" and derived_q in ("720p", "1080p", "4K")):
+        resolved_q = derived_q or canonical_q
+    else:
+        resolved_q = canonical_q
+
+    return w, h, resolved_q
+
+
 def inspect_media_file(file_path: str) -> Dict[str, Any]:
     """
     Main entry point: detects container type from extension and extracts metadata.
@@ -426,6 +506,14 @@ def inspect_media_file(file_path: str) -> Dict[str, Any]:
     if not info:
         return fn_info
 
+    # Discard bogus container probe dimensions before merging with filename info
+    raw_w = info.get("width", 0) or 0
+    raw_h = info.get("height", 0) or 0
+    if not (160 <= int(raw_w) <= 8192):
+        info["width"] = 0
+    if not (120 <= int(raw_h) <= 4320):
+        info["height"] = 0
+
     # Merge: if container inspection missed codec or resolution, fill from filename
     if (not info.get("quality") or info.get("quality") == "SD") and fn_info.get("quality") and fn_info.get("quality") != "SD":
         info["quality"] = fn_info["quality"]
@@ -439,6 +527,15 @@ def inspect_media_file(file_path: str) -> Dict[str, Any]:
 
     if not info.get("audio_codec") and fn_info.get("audio_codec"):
         info["audio_codec"] = fn_info["audio_codec"]
+
+    w, h, q = normalize_video_dimensions(
+        info.get("width", 0),
+        info.get("height", 0),
+        info.get("quality") or fn_info.get("quality") or "",
+    )
+    info["width"] = w
+    info["height"] = h
+    info["quality"] = q or "SD"
 
     # Rebuild extraInfo
     parts = []

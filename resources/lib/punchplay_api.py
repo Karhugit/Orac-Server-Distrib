@@ -19,9 +19,12 @@ Credentials stored in config.db:
   punchplay.client        — client_id used (for forward compatibility)
 """
 
+import threading
 import time
 import requests
 from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGWARNING, LOGDEBUG
+
+_refresh_lock = threading.Lock()
 
 PUNCHPLAY_BASE_URL = "https://punchplay.tv"
 PUNCHPLAY_CLIENT_ID = "ppc_6cf76fff68b27c08ad70502a"
@@ -189,7 +192,7 @@ def refresh_punchplay_token(config_db_path):
     from resources.lib.config_handler import get_config_value, update_config_values
 
     refresh_token = get_config_value("punchplay.refresh_token", config_db_path)
-    if not refresh_token:
+    if not refresh_token or refresh_token == "empty_setting":
         log("[PunchPlay] No refresh token available. Cannot refresh.", level=LOGWARNING)
         return None
 
@@ -197,11 +200,14 @@ def refresh_punchplay_token(config_db_path):
         resp = punchplay_post(PUNCHPLAY_REFRESH_URL, json_body={
             "client_id": PUNCHPLAY_CLIENT_ID,
             "refresh_token": refresh_token
-        }, timeout=15)
+        }, timeout=45, max_retries=1)
 
         if resp.status_code == 200:
             data = resp.json()
             new_access_token = data.get("access_token")
+            if not new_access_token:
+                log(f"[PunchPlay] Refresh response missing access_token: {data}", level=LOGERROR)
+                return None
             new_refresh_token = data.get("refresh_token")
             expires_in = data.get("expires_in", 3600)
             expires_at = time.time() + expires_in
@@ -225,24 +231,44 @@ def refresh_punchplay_token(config_db_path):
 def ensure_valid_punchplay_token(config_db_path):
     """
     Returns a valid PunchPlay access token, refreshing if necessary.
-    Returns None if not authenticated or refresh fails.
+    Uses a module-level lock so concurrent callers never race to consume
+    a single-use rotating refresh token.
+    Returns None if not authenticated.
     """
     from resources.lib.config_handler import get_config_value
 
     token = get_config_value("punchplay.token", config_db_path)
-    if not token:
+    if not token or token == "empty_setting":
         return None
 
     # Check expiry — refresh 5 minutes early
+    needs_refresh = False
     expires_at_str = get_config_value("punchplay.expires_at", config_db_path)
-    if expires_at_str:
+    if expires_at_str and expires_at_str != "empty_setting":
         try:
             expires_at = float(expires_at_str)
             if time.time() >= expires_at - 300:
-                log("[PunchPlay] Access token near expiry, refreshing...", level=LOGDEBUG)
-                refreshed = refresh_punchplay_token(config_db_path)
-                return refreshed or token
+                needs_refresh = True
         except (ValueError, TypeError):
             pass
 
-    return token
+    if not needs_refresh:
+        return token
+
+    with _refresh_lock:
+        fresh_token = get_config_value("punchplay.token", config_db_path)
+        if not fresh_token or fresh_token == "empty_setting":
+            return None
+
+        fresh_expires_str = get_config_value("punchplay.expires_at", config_db_path)
+        if fresh_expires_str and fresh_expires_str != "empty_setting":
+            try:
+                fresh_expires_at = float(fresh_expires_str)
+                if time.time() < fresh_expires_at - 300:
+                    return fresh_token
+            except (ValueError, TypeError):
+                pass
+
+        log("[PunchPlay] Access token near expiry, refreshing...", level=LOGDEBUG)
+        refreshed = refresh_punchplay_token(config_db_path)
+        return refreshed or fresh_token

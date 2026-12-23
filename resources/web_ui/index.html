@@ -5343,23 +5343,52 @@ Orac Server Port: 5555 (default)</div>
         // -------------------------------------------------------------
         // PUNCHPLAY AUTH LOGIC
         // -------------------------------------------------------------
-        let punchplayPollInterval = null;
+        let punchplayPollTimer = null;
+        let punchplayPollInFlight = false;
+        let punchplayAuthSessionId = 0;
+        let punchplayPollSeconds = 5;
+        let punchplayPollDeadline = 0;
         let currentPunchPlayUserCode = null;
         let currentPunchPlayDeviceCode = null;
 
+        function stopPunchPlayPolling() {
+            if (punchplayPollTimer) {
+                clearTimeout(punchplayPollTimer);
+                punchplayPollTimer = null;
+            }
+        }
+
+        function schedulePunchPlayPoll(sessionId) {
+            stopPunchPlayPolling();
+            if (sessionId !== punchplayAuthSessionId || !currentPunchPlayDeviceCode) return;
+            if (Date.now() >= punchplayPollDeadline) {
+                const statusText = document.getElementById('punchplay-status-text');
+                const statusBox = document.getElementById('punchplay-auth-status');
+                currentPunchPlayUserCode = null;
+                currentPunchPlayDeviceCode = null;
+                statusBox.style.background = 'rgba(244, 63, 94, 0.15)';
+                statusBox.style.color = '#fb7185';
+                statusBox.style.border = '1px solid rgba(244, 63, 94, 0.3)';
+                statusText.textContent = 'Authorization session expired. Please try again.';
+                return;
+            }
+            punchplayPollTimer = setTimeout(() => {
+                checkPunchPlayAuthOnce(true, sessionId);
+            }, punchplayPollSeconds * 1000);
+        }
+
         function togglePunchPlayAuthModal(show) {
             const modal = document.getElementById('punchplay-auth-modal');
+            punchplayAuthSessionId++;
+            stopPunchPlayPolling();
+            punchplayPollInFlight = false;
+            currentPunchPlayUserCode = null;
+            currentPunchPlayDeviceCode = null;
             if (show) {
                 modal.classList.add('visible');
                 startPunchPlayAuth();
             } else {
                 modal.classList.remove('visible');
-                if (punchplayPollInterval) {
-                    clearInterval(punchplayPollInterval);
-                    punchplayPollInterval = null;
-                }
-                currentPunchPlayUserCode = null;
-                currentPunchPlayDeviceCode = null;
             }
         }
 
@@ -5374,6 +5403,7 @@ Orac Server Port: 5555 (default)</div>
         }
 
         async function startPunchPlayAuth() {
+            const sessionId = punchplayAuthSessionId;
             const statusText = document.getElementById('punchplay-status-text');
             const statusBox = document.getElementById('punchplay-auth-status');
             const qrImg = document.getElementById('punchplay-qr-img');
@@ -5391,6 +5421,7 @@ Orac Server Port: 5555 (default)</div>
             try {
                 const resp = await fetch('/api/web/platforms/punchplay/start_auth', { method: 'POST' });
                 const data = await resp.json();
+                if (sessionId !== punchplayAuthSessionId) return;
                 if (data.success && data.user_code) {
                     currentPunchPlayUserCode = data.user_code;
                     currentPunchPlayDeviceCode = data.device_code;
@@ -5404,23 +5435,9 @@ Orac Server Port: 5555 (default)</div>
 
                     statusText.textContent = 'Waiting for approval on PunchPlay...';
 
-                    // Start polling
-                    if (punchplayPollInterval) clearInterval(punchplayPollInterval);
-                    let pollSeconds = data.interval || 5;
-                    let attempts = 0;
-                    let maxAttempts = Math.floor((data.expires_in || 900) / pollSeconds);
-                    punchplayPollInterval = setInterval(async () => {
-                        attempts++;
-                        if (attempts > maxAttempts) {
-                            clearInterval(punchplayPollInterval);
-                            statusBox.style.background = 'rgba(244, 63, 94, 0.15)';
-                            statusBox.style.color = '#fb7185';
-                            statusBox.style.border = '1px solid rgba(244, 63, 94, 0.3)';
-                            statusText.textContent = 'Authorization session expired. Please try again.';
-                            return;
-                        }
-                        await checkPunchPlayAuthOnce(true);
-                    }, pollSeconds * 1000);
+                    punchplayPollSeconds = data.interval || 5;
+                    punchplayPollDeadline = Date.now() + ((data.expires_in || 900) * 1000);
+                    schedulePunchPlayPoll(sessionId);
                 } else {
                     statusBox.style.background = 'rgba(244, 63, 94, 0.15)';
                     statusBox.style.color = '#fb7185';
@@ -5428,6 +5445,7 @@ Orac Server Port: 5555 (default)</div>
                     statusText.textContent = data.error || 'Failed to initialize PunchPlay authorization';
                 }
             } catch (err) {
+                if (sessionId !== punchplayAuthSessionId) return;
                 statusBox.style.background = 'rgba(244, 63, 94, 0.15)';
                 statusBox.style.color = '#fb7185';
                 statusBox.style.border = '1px solid rgba(244, 63, 94, 0.3)';
@@ -5435,8 +5453,12 @@ Orac Server Port: 5555 (default)</div>
             }
         }
 
-        async function checkPunchPlayAuthOnce(isAutoPoll = false) {
+        async function checkPunchPlayAuthOnce(isAutoPoll = false, sessionId = punchplayAuthSessionId) {
+            if (sessionId !== punchplayAuthSessionId || punchplayPollInFlight) return;
             if (!currentPunchPlayUserCode && !currentPunchPlayDeviceCode) return;
+
+            stopPunchPlayPolling();
+            punchplayPollInFlight = true;
 
             const statusText = document.getElementById('punchplay-status-text');
             const statusBox = document.getElementById('punchplay-auth-status');
@@ -5455,26 +5477,49 @@ Orac Server Port: 5555 (default)</div>
                     })
                 });
                 const data = await resp.json();
+                if (sessionId !== punchplayAuthSessionId) return;
+
                 if (data.success) {
-                    if (punchplayPollInterval) {
-                        clearInterval(punchplayPollInterval);
-                        punchplayPollInterval = null;
-                    }
+                    stopPunchPlayPolling();
+                    currentPunchPlayUserCode = null;
+                    currentPunchPlayDeviceCode = null;
                     statusBox.style.background = 'rgba(16, 185, 129, 0.15)';
                     statusBox.style.color = '#34d399';
                     statusBox.style.border = '1px solid rgba(16, 185, 129, 0.3)';
                     statusText.textContent = `Successfully authorised as ${data.username}!`;
 
                     setTimeout(() => {
-                        togglePunchPlayAuthModal(false);
+                        if (sessionId === punchplayAuthSessionId) {
+                            togglePunchPlayAuthModal(false);
+                        }
                         fetchPlatforms();
                     }, 1000);
-                } else if (!isAutoPoll) {
-                    statusText.textContent = data.error || 'Approval not detected yet. Please approve on PunchPlay.';
+                } else if (data.status === 'expired' || data.status === 'denied' || data.status === 'error') {
+                    stopPunchPlayPolling();
+                    currentPunchPlayUserCode = null;
+                    currentPunchPlayDeviceCode = null;
+                    statusBox.style.background = 'rgba(244, 63, 94, 0.15)';
+                    statusBox.style.color = '#fb7185';
+                    statusBox.style.border = '1px solid rgba(244, 63, 94, 0.3)';
+                    statusText.textContent = data.error || 'PunchPlay authorization failed. Please try again.';
+                } else if (data.status === 'slow_down') {
+                    punchplayPollSeconds = Math.max(punchplayPollSeconds + 2, data.interval || 10);
+                    schedulePunchPlayPoll(sessionId);
+                } else {
+                    if (!isAutoPoll) {
+                        statusText.textContent = data.error || 'Approval not detected yet. Please approve on PunchPlay.';
+                    }
+                    schedulePunchPlayPoll(sessionId);
                 }
             } catch (err) {
+                if (sessionId !== punchplayAuthSessionId) return;
                 if (!isAutoPoll) {
                     statusText.textContent = `Error: ${err.message}`;
+                }
+                schedulePunchPlayPoll(sessionId);
+            } finally {
+                if (sessionId === punchplayAuthSessionId) {
+                    punchplayPollInFlight = false;
                 }
             }
         }

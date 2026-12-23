@@ -288,38 +288,73 @@ def get_next_episodes(
                 r["episode_thumbnail_path"] = format_image_url(r.get("episode_thumbnail_path"), "w780")
 
             if results:
-                local_keys = set()
+                local_media_map = {}
                 if config_db_path:
                     try:
                         import os as _os
+                        from resources.lib.media_inspector import (
+                            normalize_video_dimensions,
+                            parse_filename_media_info,
+                        )
                         with db_connect(config_db_path) as cfg_conn:
                             dl_rows = cfg_conn.execute(
                                 """
-                                SELECT tmdb_id, season, episode, dest_path FROM downloads
+                                SELECT tmdb_id, season, episode, dest_path, quality, release_name FROM downloads
                                 WHERE media_type = 'episode' AND status = 'completed'
                                   AND tmdb_id IS NOT NULL AND season IS NOT NULL AND episode IS NOT NULL
                                 """
                             ).fetchall()
-                            for t_id, s_num, e_num, d_path in dl_rows:
+                            for t_id, s_num, e_num, d_path, d_quality, d_release in dl_rows:
                                 if d_path and _os.path.isfile(d_path):
                                     try:
-                                        local_keys.add((int(t_id), int(s_num), int(e_num)))
+                                        key = (int(t_id), int(s_num), int(e_num))
                                     except (ValueError, TypeError):
-                                        pass
+                                        continue
+                                    fn_meta = parse_filename_media_info(d_release or d_path) or {}
+                                    raw_q = (d_quality or "").strip() or fn_meta.get("quality") or ""
+                                    w, h, q = normalize_video_dimensions(
+                                        fn_meta.get("width", 0),
+                                        fn_meta.get("height", 0),
+                                        raw_q,
+                                    )
+                                    local_media_map[key] = {
+                                        "quality": q or "",
+                                        "width": w,
+                                        "height": h,
+                                        "video_codec": fn_meta.get("video_codec") or "",
+                                        "audio_codec": fn_meta.get("audio_codec") or "",
+                                    }
                             try:
                                 lib_rows = cfg_conn.execute(
                                     """
-                                    SELECT tmdb_id, season, episode, path FROM local_media_library
+                                    SELECT tmdb_id, season, episode, path, resolution, width, height, video_codec, audio_codec
+                                    FROM local_media_library
                                     WHERE media_type IN ('episode', 'show')
                                       AND tmdb_id IS NOT NULL AND season IS NOT NULL AND episode IS NOT NULL
                                     """
                                 ).fetchall()
-                                for t_id, s_num, e_num, l_path in lib_rows:
+                                for t_id, s_num, e_num, l_path, l_res, l_w, l_h, l_vc, l_ac in lib_rows:
                                     if l_path and _os.path.isfile(l_path):
                                         try:
-                                            local_keys.add((int(t_id), int(s_num), int(e_num)))
+                                            key = (int(t_id), int(s_num), int(e_num))
                                         except (ValueError, TypeError):
-                                            pass
+                                            continue
+                                        existing = local_media_map.get(key) or {}
+                                        fn_meta = parse_filename_media_info(l_path) or {}
+                                        raw_q = (
+                                            (l_res or "").strip()
+                                            or existing.get("quality")
+                                            or fn_meta.get("quality")
+                                            or ""
+                                        )
+                                        w, h, q = normalize_video_dimensions(l_w, l_h, raw_q)
+                                        local_media_map[key] = {
+                                            "quality": q or existing.get("quality") or "",
+                                            "width": w or existing.get("width") or 0,
+                                            "height": h or existing.get("height") or 0,
+                                            "video_codec": (l_vc or "").strip() or existing.get("video_codec") or fn_meta.get("video_codec") or "",
+                                            "audio_codec": (l_ac or "").strip() or existing.get("audio_codec") or fn_meta.get("audio_codec") or "",
+                                        }
                             except Exception:
                                 pass
                     except Exception as _e:
@@ -331,7 +366,10 @@ def get_next_episodes(
                             int(r.get("season") or 0),
                             int(r.get("episode_number") or 0),
                         )
-                        r["has_local_download"] = key in local_keys
+                        media_meta = local_media_map.get(key)
+                        r["has_local_download"] = media_meta is not None
+                        if media_meta is not None:
+                            r["local_media"] = media_meta
                     except (ValueError, TypeError):
                         r["has_local_download"] = False
 
