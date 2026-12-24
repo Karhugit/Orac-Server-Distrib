@@ -11,6 +11,26 @@ from resources.lib.log_utils import log, LOGERROR, LOGINFO, LOGWARNING, LOGDEBUG
 from resources.lib.config_handler import get_all_config
 from resources.lib.debrid_resolver import check_all_debrids_parallel, rank_and_filter_cached_results
 
+_RE_DV = re.compile(r'(?<![a-z0-9])(dolby[\s._-]?vision|dovi|dv)(?![a-z0-9])', re.IGNORECASE)
+_RE_HDR_COMPAT = re.compile(r'(?<![a-z0-9])(hdr(?!ip)(?:[\s._-]?10(?:p|plus|\+)?)?|hlg)(?![a-z0-9])', re.IGNORECASE)
+
+
+def is_dv_only_source(item):
+    """Returns True when a source is tagged Dolby Vision without HDR/HDR10/HDR10+/HLG compatibility."""
+    if not isinstance(item, dict):
+        return False
+    parts = [
+        str(item.get(k) or "")
+        for k in ("name", "display_name", "release_name", "extraInfo", "info")
+    ]
+    for path_key in ("local_path", "file_path"):
+        raw_path = item.get(path_key)
+        if raw_path:
+            parts.append(os.path.basename(str(raw_path)))
+    haystack = " ".join(parts)
+    return bool(_RE_DV.search(haystack)) and not bool(_RE_HDR_COMPAT.search(haystack))
+
+
 async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, tmdb_handler=None, results_limit=0, global_loop=None, config_db_path=None, anime_service=None):
     """
     Handles a scrape request, enriching metadata if needed and optionally using racing mode.
@@ -25,6 +45,8 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
     orac_scraping_pref = query.get("orac_scraping", ["true"])[0].lower() == 'true'
     check_debrid_pref = query.get("check_debrid", ["true"])[0].lower() == 'true'
     use_local = query.get("use_local", ["false"])[0].lower() == 'true'
+    allow_dv_only = query.get("allow_dv_only", ["true"])[0].lower() not in ("false", "0", "no")
+    filtered_dv_only_count = 0
 
     if anime_service is None:
         try:
@@ -488,6 +510,16 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
     # 3. Post-processing (Deduplicate and Sort)
     final_results = _process_results(results, strict_dedupe)
 
+    if not allow_dv_only:
+        if easynews_results:
+            before_en = len(easynews_results)
+            easynews_results = [item for item in easynews_results if not is_dv_only_source(item)]
+            filtered_dv_only_count += before_en - len(easynews_results)
+        if final_results:
+            before_res = len(final_results)
+            final_results = [item for item in final_results if not is_dv_only_source(item)]
+            filtered_dv_only_count += before_res - len(final_results)
+
     debrid_checked = False
     if config_db_path and check_debrid_pref:
         try:
@@ -559,7 +591,15 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
         except Exception as e:
             log(f"[ScrapeHandler] Error in local folder scan: {e}", level=LOGERROR)
         if local_results:
-            final_results = local_results + final_results
+            if not allow_dv_only:
+                before_local = len(local_results)
+                local_results = [item for item in local_results if not is_dv_only_source(item)]
+                filtered_dv_only_count += before_local - len(local_results)
+            if local_results:
+                final_results = local_results + final_results
+
+    if not allow_dv_only and filtered_dv_only_count > 0:
+        log(f"[ScrapeHandler] Filtered out {filtered_dv_only_count} Dolby Vision-only source(s).", level=LOGINFO)
 
     if results_limit > 0:
         final_results = final_results[:results_limit]
@@ -569,7 +609,8 @@ async def handle_scrape_request(query, scraper_manager, movies_db, tvshows_db, t
         "results": final_results, 
         "count": len(final_results),
         "enriched": bool((tmdb_id or anilist_id_param) and not query.get("name")),
-        "debrid_checked": debrid_checked
+        "debrid_checked": debrid_checked,
+        "filtered_dv_only": filtered_dv_only_count,
     }
     if anime_context:
         response_payload["anime_context"] = anime_context

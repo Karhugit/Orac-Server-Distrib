@@ -242,6 +242,7 @@ LIBERATOR2_SETTINGS_SCHEMA = [
                     {"id": "autoplay_episodes", "label": "Autoplay Episodes", "type": "bool", "default": False},
                     {"id": "orac.strict_dedupe", "label": "Strict Source Deduplication", "type": "bool", "default": False},
                     {"id": "orac.use_local_files", "label": "Use Local Orac Files", "type": "bool", "default": True},
+                    {"id": "orac.allow_dv_only", "label": "Support Dolby Vision Only Sources", "type": "bool", "default": True},
                     {"id": "orac.skip_intro", "label": "Auto-Skip Intros", "type": "bool", "default": False},
                     {"id": "nextep.auto_prompt", "label": "Show Next Episode Prompt", "type": "bool", "default": True},
                     {"id": "nextep.prompt_seconds", "label": "Next Episode Prompt Seconds Before End", "type": "int", "default": 30, "min": 10, "max": 120, "step": 5},

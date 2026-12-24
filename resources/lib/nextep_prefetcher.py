@@ -22,7 +22,7 @@ from resources.lib.config_handler import (
 from resources.lib.debrid_resolver import get_quality_rank
 from resources.lib.episodes_handler import get_next_episodes
 from resources.lib.log_utils import LOGDEBUG, LOGERROR, LOGINFO, LOGWARNING, log
-from resources.lib.scrape_handler import handle_scrape_request
+from resources.lib.scrape_handler import handle_scrape_request, is_dv_only_source
 
 PREFETCH_SWEEP_INTERVAL_SECONDS = 900  # 15 minutes
 PREFETCH_STARTUP_DELAY_SECONDS = 15
@@ -73,12 +73,17 @@ def get_prefetch_config(config_db_path: str) -> Dict[str, Any]:
         get_config_value("nextep_prefetch_keep_in_cloud", config_db_path, "true"),
         True,
     )
+    allow_dv_only = _parse_bool(
+        get_config_value("nextep_prefetch_allow_dv_only", config_db_path, "true"),
+        True,
+    )
     return {
         "enabled": enabled,
         "min_quality": min_quality,
         "max_gb": max_gb,
         "auto_delete_watched": auto_delete_watched,
         "keep_in_cloud": keep_in_cloud,
+        "allow_dv_only": allow_dv_only,
     }
 
 
@@ -108,6 +113,11 @@ def save_prefetch_config(data: Dict[str, Any], config_db_path: str) -> Dict[str,
         if "keep_in_cloud" in data
         else current["keep_in_cloud"]
     )
+    allow_dv_only = (
+        _parse_bool(data.get("allow_dv_only"), current["allow_dv_only"])
+        if "allow_dv_only" in data
+        else current["allow_dv_only"]
+    )
 
     updates = {
         "nextep_prefetch_enabled": "true" if enabled else "false",
@@ -115,6 +125,7 @@ def save_prefetch_config(data: Dict[str, Any], config_db_path: str) -> Dict[str,
         "nextep_prefetch_max_gb": str(round(max_gb, 2)).rstrip("0").rstrip(".") if max_gb > 0 else "0",
         "nextep_prefetch_auto_delete_watched": "true" if auto_delete_watched else "false",
         "nextep_prefetch_keep_in_cloud": "true" if keep_in_cloud else "false",
+        "nextep_prefetch_allow_dv_only": "true" if allow_dv_only else "false",
     }
     update_config_values(updates, config_db_path)
     return get_prefetch_config(config_db_path)
@@ -148,6 +159,7 @@ def _select_best_prefetch_source(
     results: List[Dict[str, Any]],
     min_quality: str,
     remaining_bytes: Optional[int] = None,
+    allow_dv_only: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """
     Selects the highest-ranked cached Debrid (or direct) source whose quality
@@ -161,6 +173,8 @@ def _select_best_prefetch_source(
         if not isinstance(item, dict):
             continue
         if item.get("is_local") or item.get("provider") == "orac_local":
+            continue
+        if not allow_dv_only and is_dv_only_source(item):
             continue
 
         debrid_provider = item.get("debrid") or item.get("cache_provider")
@@ -357,7 +371,20 @@ class NextEpisodePrefetcher:
         except Exception as e:
             log(f"[Prefetch] Error in on_show_dropped_or_watched: {e}", level=LOGERROR)
 
-    def _scrape_episode_sync(self, ep: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def on_show_undropped(self, tmdb_id: int):
+        """Clears backoff and triggers a sweep when a show is undropped."""
+        self._clear_backoff_for_show(int(tmdb_id))
+        config_db_path = getattr(self.app_state, "config_db_path", None)
+        if not config_db_path:
+            return
+        try:
+            cfg = get_prefetch_config(config_db_path)
+            if cfg["enabled"]:
+                self.trigger_sweep(delay_seconds=2.0)
+        except Exception as e:
+            log(f"[Prefetch] Error in on_show_undropped: {e}", level=LOGERROR)
+
+    def _scrape_episode_sync(self, ep: Dict[str, Any], allow_dv_only: bool = True) -> List[Dict[str, Any]]:
         show_tmdb_id = ep.get("show_tmdb_id") or ep.get("tmdb_id")
         season = ep.get("season")
         episode_num = ep.get("episode_number") if ep.get("episode_number") is not None else ep.get("episode")
@@ -375,6 +402,7 @@ class NextEpisodePrefetcher:
             "use_local": ["false"],
             "orac_scraping": ["true"],
             "check_debrid": ["true"],
+            "allow_dv_only": ["true" if allow_dv_only else "false"],
         }
 
         async def _run():
@@ -445,7 +473,7 @@ class NextEpisodePrefetcher:
                 summary["stopped_reason"] = "storage_cap_zero"
                 return summary
 
-            current_backoff_cfg = (cfg["min_quality"], cap_bytes)
+            current_backoff_cfg = (cfg["min_quality"], cap_bytes, cfg["allow_dv_only"])
             with self._status_lock:
                 if self._last_backoff_cfg != current_backoff_cfg:
                     self._no_match_backoff.clear()
@@ -480,7 +508,7 @@ class NextEpisodePrefetcher:
 
             log(
                 f"[Prefetch] Starting sweep over {len(next_eps)} next episode(s) "
-                f"(min_quality={cfg['min_quality']}, cap={cfg['max_gb']} GB).",
+                f"(min_quality={cfg['min_quality']}, cap={cfg['max_gb']} GB, allow_dv_only={cfg['allow_dv_only']}).",
                 level=LOGINFO,
             )
 
@@ -526,11 +554,12 @@ class NextEpisodePrefetcher:
                     break
 
                 summary["checked"] += 1
-                results = self._scrape_episode_sync(ep)
+                results = self._scrape_episode_sync(ep, allow_dv_only=cfg["allow_dv_only"])
                 chosen = _select_best_prefetch_source(
                     results,
                     min_quality=cfg["min_quality"],
                     remaining_bytes=remaining_bytes,
+                    allow_dv_only=cfg["allow_dv_only"],
                 )
                 if not chosen:
                     summary["skipped_no_match"] += 1

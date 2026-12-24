@@ -148,7 +148,8 @@ def _get_list_shows(list_name, user, tvshows_static_db_path, tvshows_dynamic_db_
         static_cursor.execute(f"""
             SELECT show_trakt_id, show_tmdb_id, imdb_id, title, year, slug, last_updated, first_aired, 
             poster_path, fanart_path, thumbnail_path, landscape_path, clearlogo_path,
-            original_title, trailer, overview, tagline, status, certification, network, country, rating, votes
+            original_title, trailer, overview, tagline, status, certification, network, country, rating, votes,
+            COALESCE(dropped, 0)
             FROM shows
             WHERE show_tmdb_id IN ({placeholders})
         """, show_ids)
@@ -185,7 +186,8 @@ def _get_list_shows(list_name, user, tvshows_static_db_path, tvshows_dynamic_db_
                 "total_watched_episodes": total_watched_episodes, "total_unaired_episodes": total_unaired_episodes,
                 "original_title": show[13], "trailer": show[14], "overview": show[15], "tagline": show[16],
                 "genres": genres_dict.get(show[1], []), "status": show[17], "certification": show[18],
-                "network": show[19], "country": show[20], "rating": show[21], "votes": show[22], "media_type": "show"
+                "network": show[19], "country": show[20], "rating": show[21], "votes": show[22],
+                "dropped": int(bool(show[23])), "media_type": "show"
             })
         if preserve_order:
             id_to_index = {int(show_id): idx for idx, show_id in enumerate(show_ids)}
@@ -1478,6 +1480,18 @@ def _enrich_external_results_watched_status(results, user, movies_dynamic_db_pat
                     GROUP BY show_id
                 """, show_ids)
                 unaired_map = {row[0]: row[1] for row in cursor.fetchall()}
+
+                # Query 5: Dropped status
+                dropped_map = {}
+                try:
+                    cursor.execute(f"""
+                        SELECT show_tmdb_id, COALESCE(dropped, 0)
+                        FROM shows
+                        WHERE show_tmdb_id IN ({placeholders})
+                    """, show_ids)
+                    dropped_map = {row[0]: int(bool(row[1])) for row in cursor.fetchall()}
+                except Exception as drop_err:
+                    log(f"[Orac] Error fetching dropped status for external shows: {drop_err}", level=LOGDEBUG)
                 
                 static_conn.execute("DETACH DATABASE dynamic_db")
                 
@@ -1488,6 +1502,7 @@ def _enrich_external_results_watched_status(results, user, movies_dynamic_db_pat
                 s['total_episodes'] = episodes_map.get(show_id, 0)
                 s['total_watched_episodes'] = watched_map.get(show_id, 0)
                 s['total_unaired_episodes'] = unaired_map.get(show_id, 0)
+                s['dropped'] = dropped_map.get(show_id, 0)
                 
         except Exception as e:
             log(f"[Orac] Error enriching external show results: {e}", level=LOGERROR)

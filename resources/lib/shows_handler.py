@@ -288,6 +288,7 @@ def handle_show_request(
                 return 200, json.dumps(formatted_show), "application/json"
             
             show_result = dict(show_data)
+            show_result["dropped"] = int(bool(show_result.get("dropped")))
             # Debug logging to verify imdb_id is present in the database row
             log(f"[ShowHandler] Raw DB row keys for TMDb ID {show_tmdb_id}: {list(show_result.keys())}", LOGDEBUG)
             log(f"[ShowHandler] IMDB ID from DB: {show_result.get('imdb_id', 'NOT FOUND')}", LOGINFO)

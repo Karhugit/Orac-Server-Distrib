@@ -1646,3 +1646,206 @@ def send_drop_to_mdblist_dropped(config_db_path, show_items):
     except Exception as e:
         log(f"[Sync Engine] MDBList drop push exception: {e}", level=LOGERROR)
     return False
+
+
+def send_undrop_to_trakt(trakt_handler, show_items):
+    """
+    Remove a list of shows from Trakt's hidden dropped section.
+    show_items: list of {"ids": {"tmdb": ..., "trakt": ...}} dicts.
+    Returns True on success.
+    """
+    if not trakt_handler or not show_items:
+        return False
+    payload = {"shows": show_items}
+    log(f"[Sync Engine] Removing {len(show_items)} undropped show(s) from Trakt hidden dropped.", level=LOGINFO)
+    try:
+        resp = trakt_handler.post("/users/hidden/dropped/remove", json=payload)
+        if resp and resp.status_code in (200, 201, 204):
+            if getattr(resp, "content", None):
+                try:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        deleted_shows = (data.get("deleted") or {}).get("shows", 0)
+                        not_found_shows = (data.get("not_found") or {}).get("shows") or []
+                        log(
+                            f"[Sync Engine] Trakt undrop response: deleted={deleted_shows}, "
+                            f"not_found={len(not_found_shows)}",
+                            level=LOGINFO,
+                        )
+                except Exception:
+                    pass
+            return True
+        log(
+            f"[Sync Engine] Trakt undrop push failed: "
+            f"{resp.status_code if resp else 'no response'} - {resp.text if resp else ''}",
+            level=LOGERROR,
+        )
+    except Exception as e:
+        log(f"[Sync Engine] Trakt undrop push exception: {e}", level=LOGERROR)
+    return False
+
+
+def send_undrop_to_simkl(config_db_path, show_items, target_status=None):
+    """
+    Remove shows from Simkl's dropped list.
+    If target_status is 'watching' or 'completed', moves via POST /sync/add-to-list.
+    Otherwise removes via POST /sync/remove-from-list.
+    Returns True on success.
+    """
+    from resources.lib.config_handler import get_config_value
+    from resources.lib.simkl_api import ensure_valid_simkl_token, get_effective_simkl_client_id
+    token = ensure_valid_simkl_token(config_db_path) or get_config_value("simkl.token", config_db_path)
+    client_id = get_effective_simkl_client_id(config_db_path)
+    if not token or not client_id or token == "empty_setting" or client_id == "empty_setting" or not show_items:
+        return False
+
+    headers = get_simkl_headers(token=token, client_id=client_id)
+    params = get_simkl_params(client_id)
+    try:
+        if target_status in ("watching", "completed"):
+            normalized = [{"to": target_status, "ids": dict(item.get("ids") or {})} for item in show_items]
+            payload = {"shows": normalized}
+            url = "https://api.simkl.com/sync/add-to-list"
+            log(f"[Sync Engine] Moving {len(normalized)} undropped show(s) to Simkl '{target_status}'.", level=LOGINFO)
+        else:
+            normalized = [{"ids": dict(item.get("ids") or {})} for item in show_items]
+            payload = {"shows": normalized}
+            url = "https://api.simkl.com/sync/remove-from-list"
+            log(f"[Sync Engine] Removing {len(normalized)} undropped show(s) from Simkl lists.", level=LOGINFO)
+
+        resp = simkl_post(url, params=params, headers=headers, json=payload, timeout=20)
+        if resp.status_code in (200, 201, 204):
+            return True
+        log(f"[Sync Engine] Simkl undrop push failed: {resp.status_code} - {resp.text}", level=LOGERROR)
+    except Exception as e:
+        log(f"[Sync Engine] Simkl undrop push exception: {e}", level=LOGERROR)
+    return False
+
+
+def send_undrop_to_mdblist_dropped(config_db_path, show_items):
+    """
+    Remove a list of shows from MDBList dropped list via POST /sync/dropped/remove (beta).
+    Returns True on success (or 404/405 when beta endpoint unavailable).
+    """
+    from resources.lib.config_handler import get_config_value
+    api_key = get_config_value("mdblist_api", config_db_path)
+    if not api_key or api_key == "empty_setting" or not show_items:
+        return False
+    payload = {"shows": show_items}
+    log(f"[Sync Engine] Removing {len(show_items)} undropped show(s) from MDBList dropped.", level=LOGINFO)
+    try:
+        url = f"https://api.mdblist.com/sync/dropped/remove?apikey={api_key}"
+        resp = requests.post(url, json=payload, timeout=20)
+        if resp.status_code in (200, 201, 204):
+            return True
+        if resp.status_code in (404, 405):
+            log("[Sync Engine] MDBList undrop endpoint not available (beta feature) — skipping.", level=LOGDEBUG)
+            return True
+        log(f"[Sync Engine] MDBList undrop push failed: {resp.status_code} - {resp.text}", level=LOGERROR)
+    except Exception as e:
+        log(f"[Sync Engine] MDBList undrop push exception: {e}", level=LOGERROR)
+    return False
+
+
+def _determine_simkl_undrop_target_status(tvshows_static_db, tvshows_dynamic_db, show_tmdb_id):
+    """Determines whether an undropped show should move to 'completed', 'watching', or be removed on Simkl."""
+    if not tvshows_dynamic_db:
+        return None
+    try:
+        with db_connect(tvshows_dynamic_db) as dyn_conn:
+            dyn_cur = dyn_conn.cursor()
+            watched_status = 0
+            has_watched_ep = False
+
+            try:
+                dyn_cur.execute(
+                    "SELECT MAX(COALESCE(watched_status, 0)) FROM user_show_sync WHERE show_tmdb_id = ?",
+                    (int(show_tmdb_id),),
+                )
+                row = dyn_cur.fetchone()
+                if row and row[0] is not None:
+                    watched_status = int(row[0])
+            except Exception:
+                pass
+
+            if watched_status == 2:
+                return "completed"
+            if watched_status == 1:
+                return "watching"
+
+            try:
+                dyn_cur.execute(
+                    "SELECT 1 FROM watched_history WHERE show_tmdb_id = ? AND is_watched = 1 LIMIT 1",
+                    (int(show_tmdb_id),),
+                )
+                if dyn_cur.fetchone():
+                    has_watched_ep = True
+            except Exception:
+                pass
+
+            if not has_watched_ep and tvshows_static_db:
+                try:
+                    with db_connect(tvshows_static_db) as stat_conn:
+                        stat_conn.execute("ATTACH DATABASE ? AS dynamic_db", (tvshows_dynamic_db,))
+                        stat_cur = stat_conn.cursor()
+                        stat_cur.execute(
+                            """
+                            SELECT 1
+                            FROM episodes e
+                            JOIN dynamic_db.watched_episodes we ON e.tmdb_id = we.tmdb_id
+                            WHERE e.show_id = ?
+                            LIMIT 1
+                            """,
+                            (int(show_tmdb_id),),
+                        )
+                        if stat_cur.fetchone():
+                            has_watched_ep = True
+                        stat_conn.execute("DETACH DATABASE dynamic_db")
+                except Exception:
+                    pass
+
+            if has_watched_ep:
+                return "watching"
+    except Exception as e:
+        log(f"[Sync Engine] Error determining Simkl undrop target status for {show_tmdb_id}: {e}", level=LOGDEBUG)
+    return None
+
+
+def push_undrop_to_providers(
+    tvshows_static_db,
+    tvshows_dynamic_db,
+    trakt_handler,
+    config_db_path,
+    show_tmdb_id,
+    show_trakt_id=None,
+):
+    """
+    Immediately pushes an undrop for `show_tmdb_id` to all authorized providers
+    so periodic syncs do not re-drop the show locally.
+    """
+    results = {}
+    if not config_db_path:
+        return results
+
+    from resources.lib.config_handler import get_authorized_watched_providers
+    authed = get_authorized_watched_providers(config_db_path) or []
+    tmdb_int = int(show_tmdb_id)
+
+    if 'trakt' in authed and trakt_handler:
+        ids = {"tmdb": tmdb_int}
+        if show_trakt_id:
+            ids["trakt"] = int(show_trakt_id)
+        results["trakt"] = send_undrop_to_trakt(trakt_handler, [{"ids": ids}])
+
+    if 'simkl' in authed:
+        target_status = _determine_simkl_undrop_target_status(tvshows_static_db, tvshows_dynamic_db, tmdb_int)
+        results["simkl"] = send_undrop_to_simkl(
+            config_db_path,
+            [{"ids": {"tmdb": tmdb_int}}],
+            target_status=target_status,
+        )
+
+    if 'mdblist' in authed:
+        results["mdblist"] = send_undrop_to_mdblist_dropped(config_db_path, [{"ids": {"tmdb": tmdb_int}}])
+
+    return results

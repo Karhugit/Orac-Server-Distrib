@@ -439,6 +439,7 @@ def get_internal_index_contents(
                         s.show_trakt_id, s.show_tmdb_id, s.imdb_id, s.title, s.year, s.slug, s.last_updated, s.first_aired, 
                         s.poster_path, s.fanart_path, s.thumbnail_path, s.landscape_path, s.clearlogo_path,
                         s.original_title, s.trailer, s.overview, s.tagline, s.status, s.certification, s.network, s.country, s.rating, s.votes,
+                        COALESCE(s.dropped, 0) as dropped,
                         tg_all.genre as item_genre,
                         uss.watched_status
                     FROM shows s
@@ -517,6 +518,7 @@ def get_internal_index_contents(
                         s.title as show_title, s.show_tmdb_id, s.show_trakt_id, s.poster_path as show_poster_path, 
                         s.fanart_path as show_fanart_path, s.clearlogo_path as show_clearlogo_path, 
                         s.landscape_path as show_landscape_path, s.overview as show_overview,
+                        COALESCE(s.dropped, 0) as show_dropped,
                         tg_all.genre as item_genre,
                         we.watched_status,
                         we.percent_watched as watched
@@ -648,6 +650,7 @@ def get_internal_index_contents(
                             "network": row['network'], "country": row['country'], "rating": row['rating'], "votes": row['votes'],
                             "watched": 100 if row['watched_status'] == 2 else 0, 
                             "watched_status": row['watched_status'] if row['watched_status'] is not None else 0,
+                            "dropped": int(bool(row['dropped'])),
                             "media_type": "tvshow"
                         })
                     else: # episode
@@ -683,6 +686,8 @@ def get_internal_index_contents(
                             "show_overview": row['show_overview'],
                             "watched": row['watched'] if row['watched'] is not None else 0,
                             "watched_status": row['watched_status'] if row['watched_status'] is not None else 0,
+                            "dropped": int(bool(row['show_dropped'])),
+                            "show_dropped": int(bool(row['show_dropped'])),
                             "media_type": "episode"
                         })
                 

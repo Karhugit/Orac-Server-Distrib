@@ -263,6 +263,61 @@ def format_tvshow(item, tmdb_handler, media_type='show'):
         "media_type": media_type,
         "watched": item.get("watched", 0),
         "watched_status": item.get("watched_status", 0),
+        "dropped": int(bool(item.get("dropped", 0))),
         "trailer": item.get("trailer", "")
     }
     return formatted
+
+
+def attach_show_dropped_flags(items, tvshows_static_db_path):
+    """
+    Attaches `dropped` (0/1) to TV show dicts in `items` by querying the local static shows DB.
+    Leaves movie items untouched and fails silently on DB/schema issues.
+    """
+    if not items or not tvshows_static_db_path:
+        return items
+
+    tv_items = []
+    tmdb_ids = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mtype = str(item.get("media_type") or "").strip().lower()
+        if mtype in ("", "show", "tvshow", "tv"):
+            raw_id = item.get("tmdb_id") or item.get("show_tmdb_id")
+            if raw_id is None:
+                continue
+            try:
+                tid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            tv_items.append((item, tid))
+            tmdb_ids.add(tid)
+
+    if not tv_items:
+        return items
+
+    dropped_ids = set()
+    try:
+        from resources.lib.db_utils import db_connect
+        id_list = sorted(tmdb_ids)
+        with db_connect(tvshows_static_db_path) as conn:
+            cursor = conn.cursor()
+            for idx in range(0, len(id_list), 500):
+                chunk = id_list[idx:idx + 500]
+                placeholders = ",".join(["?"] * len(chunk))
+                cursor.execute(
+                    f"SELECT show_tmdb_id FROM shows WHERE dropped = 1 AND show_tmdb_id IN ({placeholders})",
+                    chunk,
+                )
+                for (show_id,) in cursor.fetchall():
+                    if show_id is not None:
+                        dropped_ids.add(int(show_id))
+    except Exception as e:
+        log(f"[FormattingUtils] Could not attach dropped flags: {e}", level=LOGDEBUG)
+        return items
+
+    for item, tid in tv_items:
+        item["dropped"] = 1 if tid in dropped_ids else 0
+
+    return items

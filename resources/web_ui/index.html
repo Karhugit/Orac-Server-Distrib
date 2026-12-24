@@ -2331,6 +2331,10 @@
                         <input type="checkbox" id="prefetch-keep-in-cloud" checked style="width: 16px; height: 16px; accent-color: #38bdf8;">
                         <span>Keep copy in Debrid cloud</span>
                     </label>
+                    <label style="display: flex; align-items: center; gap: 0.55rem; font-size: 0.85rem; color: var(--text-main); cursor: pointer; padding: 0.45rem 0;">
+                        <input type="checkbox" id="prefetch-allow-dv-only" checked style="width: 16px; height: 16px; accent-color: #38bdf8;">
+                        <span>Support Dolby Vision Only Sources</span>
+                    </label>
                     <div>
                         <label for="prefetch-min-quality" style="display: block; font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.3rem;">Minimum Quality (no max limit)</label>
                         <select id="prefetch-min-quality" style="width: 100%; background: rgba(15, 23, 42, 0.75); color: var(--text-main); border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 0.45rem; padding: 0.45rem 0.65rem; font-size: 0.85rem;">
@@ -8403,11 +8407,13 @@ Orac Server Port: 5555 (default)</div>
                 const enEl = document.getElementById('prefetch-enabled');
                 const delEl = document.getElementById('prefetch-auto-delete');
                 const cloudEl = document.getElementById('prefetch-keep-in-cloud');
+                const dvEl = document.getElementById('prefetch-allow-dv-only');
                 const qualEl = document.getElementById('prefetch-min-quality');
                 const gbEl = document.getElementById('prefetch-max-gb');
                 if (enEl) enEl.checked = Boolean(cfg.enabled);
                 if (delEl) delEl.checked = cfg.auto_delete_watched !== false;
                 if (cloudEl) cloudEl.checked = cfg.keep_in_cloud !== false;
+                if (dvEl) dvEl.checked = cfg.allow_dv_only !== false;
                 if (qualEl) qualEl.value = cfg.min_quality || '1080p';
                 if (gbEl) gbEl.value = cfg.max_gb != null ? cfg.max_gb : 50;
             }
@@ -8464,6 +8470,7 @@ Orac Server Port: 5555 (default)</div>
                 enabled: Boolean(document.getElementById('prefetch-enabled')?.checked),
                 auto_delete_watched: Boolean(document.getElementById('prefetch-auto-delete')?.checked),
                 keep_in_cloud: Boolean(document.getElementById('prefetch-keep-in-cloud')?.checked),
+                allow_dv_only: Boolean(document.getElementById('prefetch-allow-dv-only')?.checked),
                 min_quality: document.getElementById('prefetch-min-quality')?.value || '1080p',
                 max_gb: Number(document.getElementById('prefetch-max-gb')?.value ?? 50),
             };

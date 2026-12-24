@@ -909,10 +909,84 @@ def drop_tvshow(static_db_path, dynamic_db_path, trakt_queue_path, trakt_handler
         else:
             log(f"[Orac] No config_db_path provided — dropped show {show_tmdb_id} will sync on next queue worker cycle", level=LOGWARNING)
 
+        try:
+            recommendations.clear_user_cache(username)
+        except Exception:
+            pass
+
         return True
 
     except Exception as e:
         log(f"[Orac] Error in drop_tvshow: {e}", level=LOGERROR)
+        return False
+
+
+def undrop_tvshow(static_db_path, dynamic_db_path, trakt_queue_path, trakt_handler, show_tmdb_id, username, config_db_path=None):
+    """
+    Mark a TV show as undropped.
+    1. Updates local database to set dropped=0 and clears per-provider sync timestamps
+    2. Immediately pushes the undrop to all authorized providers via push_undrop_to_providers
+    """
+    try:
+        show_trakt_id = None
+        with db_connect(static_db_path) as static_conn:
+            static_cursor = static_conn.cursor()
+
+            # Step 1: Verify the show exists
+            static_cursor.execute("SELECT show_trakt_id FROM shows WHERE show_tmdb_id = ?", (show_tmdb_id,))
+            row = static_cursor.fetchone()
+            if not row:
+                log(f"[Orac] Could not find TV show {show_tmdb_id} in static database to undrop", level=LOGWARNING)
+                return False
+            show_trakt_id = row[0]
+
+            # Step 2: Ensure dropped column and per-provider sync columns exist
+            for col_def in [
+                "dropped INTEGER DEFAULT 0",
+                "trakt_dropped_synced_at TEXT",
+                "simkl_dropped_synced_at TEXT",
+                "mdblist_dropped_synced_at TEXT",
+            ]:
+                try:
+                    static_cursor.execute(f"ALTER TABLE shows ADD COLUMN {col_def}")
+                except Exception:
+                    pass  # Column already exists
+
+            # Step 3: Mark as undropped and clear sync timestamps
+            static_cursor.execute(
+                "UPDATE shows SET dropped = 0, trakt_dropped_synced_at = NULL, simkl_dropped_synced_at = NULL, mdblist_dropped_synced_at = NULL "
+                "WHERE show_tmdb_id = ?",
+                (show_tmdb_id,)
+            )
+            static_conn.commit()
+            log(f"[Orac] Successfully marked TV show {show_tmdb_id} as undropped in local DB", level=LOGINFO)
+
+        # Step 4: Immediately push undrop to all authorized providers
+        if config_db_path:
+            try:
+                from resources.lib.sync_engine import push_undrop_to_providers
+                push_undrop_to_providers(
+                    static_db_path,
+                    dynamic_db_path,
+                    trakt_handler,
+                    config_db_path,
+                    show_tmdb_id,
+                    show_trakt_id=show_trakt_id,
+                )
+            except Exception as e:
+                log(f"[Orac] Error pushing undropped show {show_tmdb_id} to providers: {e}", level=LOGERROR)
+        else:
+            log(f"[Orac] No config_db_path provided — undropped show {show_tmdb_id} only updated locally", level=LOGWARNING)
+
+        try:
+            recommendations.clear_user_cache(username)
+        except Exception:
+            pass
+
+        return True
+
+    except Exception as e:
+        log(f"[Orac] Error in undrop_tvshow: {e}", level=LOGERROR)
         return False
 
 

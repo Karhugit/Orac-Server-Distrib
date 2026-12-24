@@ -51,7 +51,7 @@ def apply_discover_noise_filters(processed_params, item_type):
 
 
 
-def handle_discover_request(item_type, query_params, tmdb_handler, ext_indexes_cursor, trakt_handler=None):
+def handle_discover_request(item_type, query_params, tmdb_handler, ext_indexes_cursor, trakt_handler=None, tvshows_static_db_path=None):
     """
     Handles a discover request by forwarding it to TMDb or Trakt Calendar and formatting the response.
     """
@@ -247,6 +247,10 @@ def handle_discover_request(item_type, query_params, tmdb_handler, ext_indexes_c
                     'votes': movie.get('vote_count'),
                     'genre_ids': movie.get('genre_ids', [])
                 })
+
+        if item_type == 'tv' and tvshows_static_db_path:
+            from .formatting_utils import attach_show_dropped_flags
+            attach_show_dropped_flags(formatted_results, tvshows_static_db_path)
 
         if paginated:
             total_chunk_pages = max(1, math.ceil(tmdb_total_pages / pages_per_batch)) if tmdb_total_pages > 0 else 1

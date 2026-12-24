@@ -15,6 +15,10 @@ from concurrent.futures import ThreadPoolExecutor
 import xbmc
 from fastapi import FastAPI, Request, Response, HTTPException, Path, Query
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, FileResponse, HTMLResponse
+
+
+class StreamingFileResponse(FileResponse):
+    chunk_size = 512 * 1024  # 512 KB chunks for smooth HTTP media streaming
 import secrets
 import hashlib
 import base64
@@ -33,7 +37,7 @@ from resources.lib.stale_episode_refresh import StaleEpisodeRefreshWorker
 from resources.lib.tvmaze_client import get_tvmaze_client
 from resources.lib.db_sync_manager import sync_lists_and_items, sync_single_list_items, remove_single_list_items
 from resources.lib.episodes_handler import get_next_episodes
-from resources.lib.watched import update_next_episode, mark_movie_watched, mark_tvshow_watched, drop_tvshow, scrobble_anime_playback
+from resources.lib.watched import update_next_episode, mark_movie_watched, mark_tvshow_watched, drop_tvshow, undrop_tvshow, scrobble_anime_playback
 from resources.lib.anime_service import AnimeCoordinateService, upsert_custom_override, get_custom_overrides, delete_custom_override
 from resources.lib.anilist_client import (
     fetch_anime_list, fetch_anime_details, fetch_viewer_info, fetch_user_profile,
@@ -335,22 +339,28 @@ def app_factory(
             nonlocal _provider_sync_counter, _update_check_counter
             while True:
                 try:
-                    current_username = get_trakt_user(config_db_path=application.state.config_db_path)
-                    await sync_lists_and_items(
-                        application.state.trakt_handler,
-                        application.state.tmdb_handler,
-                        application.state.movies_static_db_path,
-                        application.state.movies_dynamic_db_path,
-                        application.state.tvshows_static_db_path,
-                        application.state.tvshows_dynamic_db_path,
-                        application.state.lists_db_path,
-                        application.state.trakt_update_queue_path,
-                        application.state.trakt_queue_worker,
-                        current_username,
-                        external_indexes_db_path=application.state.ext_indexes_db_path,
-                        config_db_path=application.state.config_db_path,
-                        tags_db_path=application.state.tags_db_path
-                    )
+                    current_username = await asyncio.to_thread(get_trakt_user, config_db_path=application.state.config_db_path)
+
+                    def _run_sync_in_thread(username):
+                        asyncio.run(
+                            sync_lists_and_items(
+                                application.state.trakt_handler,
+                                application.state.tmdb_handler,
+                                application.state.movies_static_db_path,
+                                application.state.movies_dynamic_db_path,
+                                application.state.tvshows_static_db_path,
+                                application.state.tvshows_dynamic_db_path,
+                                application.state.lists_db_path,
+                                application.state.trakt_update_queue_path,
+                                application.state.trakt_queue_worker,
+                                username,
+                                external_indexes_db_path=application.state.ext_indexes_db_path,
+                                config_db_path=application.state.config_db_path,
+                                tags_db_path=application.state.tags_db_path,
+                            )
+                        )
+
+                    await asyncio.to_thread(_run_sync_in_thread, current_username)
                 except Exception as e:
                     log(f"[Orac] Error in hourly sync loop: {e}", level=LOGERROR)
 
@@ -359,7 +369,8 @@ def app_factory(
                 if _provider_sync_counter >= 24:
                     _provider_sync_counter = 0
                     try:
-                        sync_watch_providers(
+                        await asyncio.to_thread(
+                            sync_watch_providers,
                             application.state.tmdb_handler,
                             application.state.config_db_path,
                         )
@@ -721,7 +732,13 @@ def app_factory(
         movie_tmdb_id = query.get("tmdb_id", [None])[0]
         if not movie_tmdb_id:
             return PlainTextResponse("Missing movie id", status_code=400)
-        status, body, content_type = handle_movie_request(movie_tmdb_id, app.state.movies_dynamic_db_path, app.state.movies_static_db_path, app.state.tmdb_handler)
+        status, body, content_type = await asyncio.to_thread(
+            handle_movie_request,
+            movie_tmdb_id,
+            app.state.movies_dynamic_db_path,
+            app.state.movies_static_db_path,
+            app.state.tmdb_handler,
+        )
         return send_safe(status, body, content_type)
 
     @app.get("/show")
@@ -732,7 +749,8 @@ def app_factory(
         local_only = query.get("local_only", ["false"])[0].lower() == "true"
         if not show_tmdb_id:
             return PlainTextResponse("Missing show tmdb_id", status_code=400)
-        status, body, content_type = handle_show_request(
+        status, body, content_type = await asyncio.to_thread(
+            handle_show_request,
             show_tmdb_id,
             user,
             app.state.tvshows_static_db_path,
@@ -776,17 +794,17 @@ def app_factory(
         result = []
         if list_name == 'my_lists':
             if item_type.lower() == 'all':
-                result = get_all_lists(app.state.lists_db_path, app.state.ext_indexes_db_path, exclude_empty=exclude_empty, config_db_path=app.state.config_db_path)
+                result = await asyncio.to_thread(get_all_lists, app.state.lists_db_path, app.state.ext_indexes_db_path, exclude_empty=exclude_empty, config_db_path=app.state.config_db_path)
             else:
-                result = get_my_lists(app.state.lists_db_path, list_name, item_type, app.state.ext_indexes_db_path, exclude_empty=exclude_empty, config_db_path=app.state.config_db_path)
+                result = await asyncio.to_thread(get_my_lists, app.state.lists_db_path, list_name, item_type, app.state.ext_indexes_db_path, exclude_empty=exclude_empty, config_db_path=app.state.config_db_path)
         elif list_name == 'add_list_options':
             trakt_user = await get_t_user(app)
-            result = get_add_options(app.state.lists_db_path, item_type, tmdb_id, app.state.movies_static_db_path, app.state.tvshows_static_db_path, trakt_user, app.state.tmdb_handler, config_db_path=app.state.config_db_path)
+            result = await asyncio.to_thread(get_add_options, app.state.lists_db_path, item_type, tmdb_id, app.state.movies_static_db_path, app.state.tvshows_static_db_path, trakt_user, app.state.tmdb_handler, config_db_path=app.state.config_db_path)
         elif list_name == 'remove_list_options':
             trakt_user = await get_t_user(app)
-            result = get_remove_options(app.state.lists_db_path, item_type, tmdb_id, app.state.movies_static_db_path, app.state.tvshows_static_db_path, trakt_user, app.state.tmdb_handler, config_db_path=app.state.config_db_path)
+            result = await asyncio.to_thread(get_remove_options, app.state.lists_db_path, item_type, tmdb_id, app.state.movies_static_db_path, app.state.tvshows_static_db_path, trakt_user, app.state.tmdb_handler, config_db_path=app.state.config_db_path)
         elif list_name == 'generic_lists':
-            result = get_generic_lists(app.state.lists_db_path, list_name, item_type, app.state.ext_indexes_db_path, config_db_path=app.state.config_db_path)
+            result = await asyncio.to_thread(get_generic_lists, app.state.lists_db_path, list_name, item_type, app.state.ext_indexes_db_path, config_db_path=app.state.config_db_path)
         
         if result is not None:
             return JSONResponse(status_code=200, content=result)
@@ -799,7 +817,8 @@ def app_factory(
         user = query.get("user", [None])[0]
         include_unaired = query.get("include_unaired", ["false"])[0].lower() in ("true", "1", "yes")
         include_watchlists = query.get("include_watchlists", ["false"])[0].lower() in ("true", "1", "yes")
-        result = get_next_episodes(
+        result = await asyncio.to_thread(
+            get_next_episodes,
             app.state.tvshows_dynamic_db_path,
             app.state.tvshows_static_db_path,
             user=user,
@@ -820,7 +839,13 @@ def app_factory(
         if not query_str:
             return PlainTextResponse("Missing search query", status_code=400)
         try:
-            results = search_tmdb(query_str, app.state.tmdb_handler, item_type=item_type)
+            def _run_search():
+                found = search_tmdb(query_str, app.state.tmdb_handler, item_type=item_type)
+                from .formatting_utils import attach_show_dropped_flags
+                attach_show_dropped_flags(found, app.state.tvshows_static_db_path)
+                return found
+
+            results = await asyncio.to_thread(_run_search)
             return JSONResponse(status_code=200, content=results)
         except Exception as e:
             return PlainTextResponse("Error searching TMDb", status_code=500)
@@ -950,7 +975,8 @@ def app_factory(
             user = explicit_user or await get_t_user(app) or ""
             include_unaired = query.get("include_unaired", ["false"])[0].lower() in ("true", "1", "yes")
             include_watchlists = query.get("include_watchlists", ["false"])[0].lower() in ("true", "1", "yes")
-            results = get_internal_index_contents(
+            results = await asyncio.to_thread(
+                get_internal_index_contents,
                 app.state.ext_indexes_db_path,
                 index_id,
                 media_type,
@@ -1103,27 +1129,31 @@ def app_factory(
 
     @app.get("/tags/{tag_name}/items")
     async def get_tag_items_route(tag_name: str):
-        from .tags_handler import get_items_with_tag
-        items = get_items_with_tag(app.state.tags_db_path, tag_name)
-        enriched_items = []
-        for item in items:
-            m_type = item['media_type']
-            m_id = item['tmdb_id']
-            try:
-                if m_type == 'movie':
-                    status, body, _ = handle_movie_request(m_id, app.state.movies_dynamic_db_path, app.state.movies_static_db_path, app.state.tmdb_handler)
-                    if status == 200:
-                        data = json.loads(body)
-                        data['media_type'] = m_type
-                        enriched_items.append(data)
-                elif m_type in ('show', 'tvshow'):
-                    status, body, _ = handle_show_request(m_id, "", app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.tmdb_handler)
-                    if status == 200:
-                        data = json.loads(body)
-                        data['media_type'] = m_type
-                        enriched_items.append(data)
-            except Exception:
-                continue
+        def _load_tag_items():
+            from .tags_handler import get_items_with_tag
+            items = get_items_with_tag(app.state.tags_db_path, tag_name)
+            enriched = []
+            for item in items:
+                m_type = item['media_type']
+                m_id = item['tmdb_id']
+                try:
+                    if m_type == 'movie':
+                        status, body, _ = handle_movie_request(m_id, app.state.movies_dynamic_db_path, app.state.movies_static_db_path, app.state.tmdb_handler)
+                        if status == 200:
+                            data = json.loads(body)
+                            data['media_type'] = m_type
+                            enriched.append(data)
+                    elif m_type in ('show', 'tvshow'):
+                        status, body, _ = handle_show_request(m_id, "", app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.tmdb_handler)
+                        if status == 200:
+                            data = json.loads(body)
+                            data['media_type'] = m_type
+                            enriched.append(data)
+                except Exception:
+                    continue
+            return enriched
+
+        enriched_items = await asyncio.to_thread(_load_tag_items)
         return JSONResponse(status_code=200, content={"success": True, "items": enriched_items})
 
     @app.get("/recommendations/movies")
@@ -1168,11 +1198,12 @@ def app_factory(
     async def collections_movies(request: Request):
         query = parse_qs_fastapi(request)
         user = query.get("user", [None])[0] or await get_t_user(app) or ""
-        status, body, content_type = handle_collections_request(
-            app.state.movies_static_db_path, 
-            app.state.movies_dynamic_db_path, 
+        status, body, content_type = await asyncio.to_thread(
+            handle_collections_request,
+            app.state.movies_static_db_path,
+            app.state.movies_dynamic_db_path,
             tmdb_handler=app.state.tmdb_handler,
-            user=user
+            user=user,
         )
         return send_safe(status, body, content_type)
 
@@ -1244,7 +1275,7 @@ def app_factory(
         handler = _resolve_tmdb_handler()
         if not handler:
             return JSONResponse(status_code=503, content={'success': False, 'error': 'TMDB API key not configured in Orac'})
-        data = handler._get("/search/person", params={"query": q, "language": "en", "page": page})
+        data = await asyncio.to_thread(handler._get, "/search/person", params={"query": q, "language": "en", "page": page})
         return JSONResponse(status_code=200, content=data or {"results": []})
 
     @app.get("/person/{person_id}")
@@ -1252,9 +1283,10 @@ def app_factory(
         handler = _resolve_tmdb_handler()
         if not handler:
             return JSONResponse(status_code=503, content={'success': False, 'error': 'TMDB API key not configured in Orac'})
-        data = handler._get(
+        data = await asyncio.to_thread(
+            handler._get,
             f"/person/{person_id}",
-            params={"language": "en", "append_to_response": "external_ids,combined_credits"}
+            params={"language": "en", "append_to_response": "external_ids,combined_credits"},
         )
         if not data:
             return JSONResponse(status_code=404, content={'success': False, 'error': 'Person not found'})
@@ -1265,39 +1297,54 @@ def app_factory(
         if item_type.lower() == 'anime':
             return await discover_anime_route(request)
         query = parse_qs_fastapi(request)
-        conn = None
+
+        def _run_discover():
+            conn = None
+            try:
+                conn = app.state.db_manager.get_connection(app.state.ext_indexes_db_path)
+                cursor = conn.cursor()
+                return handle_discover_request(
+                    item_type,
+                    query,
+                    app.state.tmdb_handler,
+                    cursor,
+                    trakt_handler=getattr(app.state, 'trakt_handler', None),
+                    tvshows_static_db_path=app.state.tvshows_static_db_path,
+                )
+            finally:
+                if conn:
+                    conn.close()
+
         try:
-            conn = app.state.db_manager.get_connection(app.state.ext_indexes_db_path)
-            cursor = conn.cursor()
-            status, body, content_type = handle_discover_request(
-                item_type, query, app.state.tmdb_handler, cursor, trakt_handler=getattr(app.state, 'trakt_handler', None)
-            )
+            status, body, content_type = await asyncio.to_thread(_run_discover)
             return send_safe(status, body, content_type)
         except Exception:
             return PlainTextResponse("Database error", status_code=500)
-        finally:
-            if conn:
-                conn.close()
 
     @app.get("/discover/trakt")
     @app.get("/api/web/discover/trakt")
     async def discover_trakt_route(request: Request):
         query = parse_qs_fastapi(request)
-        conn = None
+
+        def _run_discover_trakt():
+            conn = None
+            try:
+                conn = app.state.db_manager.get_connection(app.state.ext_indexes_db_path)
+                cursor = conn.cursor()
+                from .trakt_calendar_handler import handle_trakt_calendar_request
+                return handle_trakt_calendar_request(
+                    query, getattr(app.state, 'trakt_handler', None), cursor
+                )
+            finally:
+                if conn:
+                    conn.close()
+
         try:
-            conn = app.state.db_manager.get_connection(app.state.ext_indexes_db_path)
-            cursor = conn.cursor()
-            from .trakt_calendar_handler import handle_trakt_calendar_request
-            status, body, content_type = handle_trakt_calendar_request(
-                query, getattr(app.state, 'trakt_handler', None), cursor
-            )
+            status, body, content_type = await asyncio.to_thread(_run_discover_trakt)
             return send_safe(status, body, content_type)
         except Exception as e:
             log(f"Error in discover_trakt_route: {e}", level=LOGERROR)
             return JSONResponse(status_code=500, content={"error": str(e)})
-        finally:
-            if conn:
-                conn.close()
 
     @app.get("/discover/anime")
     @app.get("/api/web/discover/anime")
@@ -4030,14 +4077,17 @@ def app_factory(
             show_trakt_id = int(query.get("show_trakt_id", [0])[0])
             pw = query.get("percent_watched", [None])[0]
             percent = int(float(pw)) if pw else 100
-            update_next_episode(
-                app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.trakt_update_queue_path,
-                app.state.trakt_handler, app.state.tmdb_handler, watched_type, int(watched_tmdb_id), show_trakt_id, int(season), int(episode),
-                percent_watched=percent, username=username
-            )
-            prefetcher = getattr(app.state, 'nextep_prefetcher', None)
-            if prefetcher:
-                prefetcher.on_episode_watched(int(watched_tmdb_id), int(season), int(episode), percent_watched=percent)
+            def _mark_episode():
+                update_next_episode(
+                    app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.trakt_update_queue_path,
+                    app.state.trakt_handler, app.state.tmdb_handler, watched_type, int(watched_tmdb_id), show_trakt_id, int(season), int(episode),
+                    percent_watched=percent, username=username
+                )
+                prefetcher = getattr(app.state, 'nextep_prefetcher', None)
+                if prefetcher:
+                    prefetcher.on_episode_watched(int(watched_tmdb_id), int(season), int(episode), percent_watched=percent)
+
+            await asyncio.to_thread(_mark_episode)
             return Response(status_code=204)
         elif watched_type == "movie":
             movie_tmdb_id = query.get("tmdb_id", [None])[0]
@@ -4045,7 +4095,8 @@ def app_factory(
                 return PlainTextResponse("Missing tmdb_id for movie", status_code=400)
             pw = query.get("percent_watched", [None])[0]
             percent = int(float(pw)) if pw else 100
-            mark_movie_watched(
+            await asyncio.to_thread(
+                mark_movie_watched,
                 app.state.movies_static_db_path, app.state.movies_dynamic_db_path, app.state.trakt_update_queue_path, app.state.trakt_handler, app.state.tmdb_handler, int(movie_tmdb_id), percent_watched=percent, username=username
             )
             return Response(status_code=204)
@@ -4055,12 +4106,16 @@ def app_factory(
                  return PlainTextResponse("Missing tmdb_id for tvshow", status_code=400)
             pw = query.get("percent_watched", [None])[0]
             percent = int(float(pw)) if pw else 100
-            mark_tvshow_watched(
-                app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.trakt_update_queue_path, app.state.trakt_handler, app.state.tmdb_handler, int(watched_tmdb_id), percent_watched=percent, username=username
-            )
-            prefetcher = getattr(app.state, 'nextep_prefetcher', None)
-            if prefetcher:
-                prefetcher.on_show_dropped_or_watched(int(watched_tmdb_id))
+
+            def _mark_show():
+                mark_tvshow_watched(
+                    app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.trakt_update_queue_path, app.state.trakt_handler, app.state.tmdb_handler, int(watched_tmdb_id), percent_watched=percent, username=username
+                )
+                prefetcher = getattr(app.state, 'nextep_prefetcher', None)
+                if prefetcher:
+                    prefetcher.on_show_dropped_or_watched(int(watched_tmdb_id))
+
+            await asyncio.to_thread(_mark_show)
             return Response(status_code=204)
         return Response(status_code=400)
 
@@ -4071,16 +4126,47 @@ def app_factory(
         if not watched_tmdb_id:
             return PlainTextResponse("Missing tmdb_id", status_code=400)
         username = await get_t_user(app)
-        drop_tvshow(app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.trakt_update_queue_path, app.state.trakt_handler, int(watched_tmdb_id), username=username, config_db_path=getattr(app.state, 'config_db_path', None))
-        prefetcher = getattr(app.state, 'nextep_prefetcher', None)
-        if prefetcher:
-            prefetcher.on_show_dropped_or_watched(int(watched_tmdb_id))
+
+        def _do_drop():
+            drop_tvshow(app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.trakt_update_queue_path, app.state.trakt_handler, int(watched_tmdb_id), username=username, config_db_path=getattr(app.state, 'config_db_path', None))
+            prefetcher = getattr(app.state, 'nextep_prefetcher', None)
+            if prefetcher:
+                prefetcher.on_show_dropped_or_watched(int(watched_tmdb_id))
+
+        await asyncio.to_thread(_do_drop)
+        return Response(status_code=204)
+
+    @app.put("/undrop_tvshow")
+    async def undrop_tv(request: Request):
+        query = parse_qs_fastapi(request)
+        watched_tmdb_id = query.get("tmdb_id", [None])[0]
+        if not watched_tmdb_id:
+            return PlainTextResponse("Missing tmdb_id", status_code=400)
+        username = await get_t_user(app)
+
+        def _do_undrop():
+            undrop_tvshow(app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.trakt_update_queue_path, app.state.trakt_handler, int(watched_tmdb_id), username=username, config_db_path=getattr(app.state, 'config_db_path', None))
+            prefetcher = getattr(app.state, 'nextep_prefetcher', None)
+            if prefetcher and hasattr(prefetcher, 'on_show_undropped'):
+                prefetcher.on_show_undropped(int(watched_tmdb_id))
+
+        await asyncio.to_thread(_do_undrop)
         return Response(status_code=204)
 
     @app.put("/add_to_list")
     async def p_add_to_list(request: Request):
         query = parse_qs_fastapi(request)
-        result = add_to_list(query, app.state.trakt_handler, app.state.tmdb_handler, app.state.lists_db_path, app.state.movies_static_db_path, app.state.tvshows_static_db_path, app.state.trakt_update_queue_path, movies_dynamic_db_path=app.state.movies_dynamic_db_path)
+        result = await asyncio.to_thread(
+            add_to_list,
+            query,
+            app.state.trakt_handler,
+            app.state.tmdb_handler,
+            app.state.lists_db_path,
+            app.state.movies_static_db_path,
+            app.state.tvshows_static_db_path,
+            app.state.trakt_update_queue_path,
+            movies_dynamic_db_path=app.state.movies_dynamic_db_path,
+        )
         if result.get("status") == "success":
             worker = getattr(app.state, "trakt_queue_worker", None)
             if worker:
@@ -4090,7 +4176,16 @@ def app_factory(
     @app.put("/remove_from_list")
     async def p_rm_from_list(request: Request):
         query = parse_qs_fastapi(request)
-        result = remove_from_list(query, app.state.trakt_handler, app.state.tmdb_handler, app.state.lists_db_path, app.state.movies_static_db_path, app.state.tvshows_static_db_path, app.state.trakt_update_queue_path)
+        result = await asyncio.to_thread(
+            remove_from_list,
+            query,
+            app.state.trakt_handler,
+            app.state.tmdb_handler,
+            app.state.lists_db_path,
+            app.state.movies_static_db_path,
+            app.state.tvshows_static_db_path,
+            app.state.trakt_update_queue_path,
+        )
         if result.get("status") == "success":
             worker = getattr(app.state, "trakt_queue_worker", None)
             if worker:
@@ -4884,7 +4979,7 @@ def app_factory(
             res = watcher.trigger_scan(synchronous=False, slots=target_slots, manual=True)
             return JSONResponse(status_code=200, content={"success": True, **res})
 
-    @app.get("/api/local_folders/stream")
+    @app.api_route("/api/local_folders/stream", methods=["GET", "HEAD"])
     async def api_local_folders_stream(request: Request, file: str = Query(...)):
         import mimetypes
         from resources.lib.local_folders_handler import SUPPORTED_VIDEO_EXTENSIONS
@@ -4907,7 +5002,7 @@ def app_factory(
                 mime_type = 'video/mp2t'
             else:
                 mime_type = 'video/mp4'
-        return FileResponse(
+        return StreamingFileResponse(
             path=file_path,
             filename=os.path.basename(file_path),
             media_type=mime_type,
