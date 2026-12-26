@@ -989,6 +989,9 @@ def app_factory(
                 include_unaired=include_unaired,
                 include_watchlists=include_watchlists,
                 next_ep_user=explicit_user,
+                trakt_handler=app.state.trakt_handler,
+                tmdb_handler=app.state.tmdb_handler,
+                trakt_update_queue_path=app.state.trakt_update_queue_path,
             )
             return JSONResponse(status_code=200, content={"success": True, "results": results})
         except Exception as e:
@@ -1121,14 +1124,10 @@ def app_factory(
             tags = get_all_tags(app.state.tags_db_path)
         return JSONResponse(status_code=200, content={"success": True, "tags": tags})
 
-    @app.get("/tags/{media_type}/{tmdb_id}")
-    async def get_tags_for_item_route(media_type: str, tmdb_id: int):
-        from .tags_handler import get_tags_for_item
-        tags = get_tags_for_item(app.state.tags_db_path, media_type, tmdb_id)
-        return JSONResponse(status_code=200, content={"success": True, "tags": tags})
-
     @app.get("/tags/{tag_name}/items")
     async def get_tag_items_route(tag_name: str):
+        user = await get_t_user(app) or ""
+
         def _load_tag_items():
             from .tags_handler import get_items_with_tag
             items = get_items_with_tag(app.state.tags_db_path, tag_name)
@@ -1141,12 +1140,21 @@ def app_factory(
                         status, body, _ = handle_movie_request(m_id, app.state.movies_dynamic_db_path, app.state.movies_static_db_path, app.state.tmdb_handler)
                         if status == 200:
                             data = json.loads(body)
+                            data.setdefault('tmdb_id', m_id)
                             data['media_type'] = m_type
                             enriched.append(data)
                     elif m_type in ('show', 'tvshow'):
-                        status, body, _ = handle_show_request(m_id, "", app.state.tvshows_static_db_path, app.state.tvshows_dynamic_db_path, app.state.tmdb_handler)
+                        status, body, _ = handle_show_request(
+                            m_id,
+                            user,
+                            app.state.tvshows_static_db_path,
+                            app.state.tvshows_dynamic_db_path,
+                            app.state.tmdb_handler,
+                            config_db_path=app.state.config_db_path,
+                        )
                         if status == 200:
                             data = json.loads(body)
+                            data.setdefault('tmdb_id', data.get('show_tmdb_id') or m_id)
                             data['media_type'] = m_type
                             enriched.append(data)
                 except Exception:
@@ -1155,6 +1163,12 @@ def app_factory(
 
         enriched_items = await asyncio.to_thread(_load_tag_items)
         return JSONResponse(status_code=200, content={"success": True, "items": enriched_items})
+
+    @app.get("/tags/{media_type}/{tmdb_id}")
+    async def get_tags_for_item_route(media_type: str, tmdb_id: int):
+        from .tags_handler import get_tags_for_item
+        tags = get_tags_for_item(app.state.tags_db_path, media_type, tmdb_id)
+        return JSONResponse(status_code=200, content={"success": True, "tags": tags})
 
     @app.get("/recommendations/movies")
     async def rec_movies(request: Request):
@@ -3330,7 +3344,8 @@ def app_factory(
                     static_db = app.state.movies_static_db_path
                     dynamic_db = app.state.movies_dynamic_db_path
                 user = await get_t_user(app) or ""
-                results = get_internal_index_contents(
+                results = await asyncio.to_thread(
+                    get_internal_index_contents,
                     app.state.ext_indexes_db_path,
                     index_id,
                     item_type,
@@ -3340,6 +3355,9 @@ def app_factory(
                     tags_db_path=app.state.tags_db_path,
                     lists_db_path=app.state.lists_db_path,
                     config_db_path=app.state.config_db_path,
+                    trakt_handler=app.state.trakt_handler,
+                    tmdb_handler=app.state.tmdb_handler,
+                    trakt_update_queue_path=app.state.trakt_update_queue_path,
                 )
                 from resources.lib.formatting_utils import format_image_url
                 for r in results:
@@ -4751,7 +4769,32 @@ def app_factory(
             media_type = params.get('media_type')
             tmdb_id = int(params.get('tmdb_id'))
             tag_name = json_body.get('tag')
-            success = add_tag_to_item(app.state.tags_db_path, media_type, tmdb_id, tag_name, movies_static_db_path=app.state.movies_static_db_path, tvshows_static_db_path=app.state.tvshows_static_db_path)
+
+            def _do_add_tag():
+                ok = add_tag_to_item(
+                    app.state.tags_db_path,
+                    media_type,
+                    tmdb_id,
+                    tag_name,
+                    movies_static_db_path=app.state.movies_static_db_path,
+                    tvshows_static_db_path=app.state.tvshows_static_db_path,
+                )
+                if ok:
+                    from .tags_handler import ensure_tagged_item_in_static_db
+                    ensure_tagged_item_in_static_db(
+                        media_type,
+                        tmdb_id,
+                        movies_static_db_path=app.state.movies_static_db_path,
+                        movies_dynamic_db_path=app.state.movies_dynamic_db_path,
+                        tvshows_static_db_path=app.state.tvshows_static_db_path,
+                        trakt_update_queue_path=app.state.trakt_update_queue_path,
+                        trakt_handler=app.state.trakt_handler,
+                        tmdb_handler=app.state.tmdb_handler,
+                        tags_db_path=app.state.tags_db_path,
+                    )
+                return ok
+
+            success = await asyncio.to_thread(_do_add_tag)
             return JSONResponse(status_code=200 if success else 500, content={"success": success})
         except:
             return JSONResponse(status_code=400, content={"success": False, "error": "Invalid request"})

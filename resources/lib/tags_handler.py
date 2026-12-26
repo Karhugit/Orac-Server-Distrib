@@ -247,7 +247,7 @@ def _get_trakt_id(media_type, tmdb_id, movies_static_db_path, tvshows_static_db_
                 cursor.execute("SELECT trakt_id FROM movies WHERE tmdb_id = ?", (tmdb_id,))
                 row = cursor.fetchone()
                 return row[0] if row else None
-        elif media_type == 'show' and tvshows_static_db_path:
+        elif media_type in ('show', 'tvshow') and tvshows_static_db_path:
             with db_connect(tvshows_static_db_path) as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT show_trakt_id FROM shows WHERE show_tmdb_id = ?", (tmdb_id,))
@@ -256,3 +256,112 @@ def _get_trakt_id(media_type, tmdb_id, movies_static_db_path, tvshows_static_db_
     except Exception as e:
         log(f"[Orac] Error looking up trakt_id for {media_type}/{tmdb_id}: {e}", level=LOGERROR)
     return None
+
+
+def ensure_tagged_item_in_static_db(
+    media_type,
+    tmdb_id,
+    movies_static_db_path=None,
+    movies_dynamic_db_path=None,
+    tvshows_static_db_path=None,
+    trakt_update_queue_path=None,
+    trakt_handler=None,
+    tmdb_handler=None,
+    tags_db_path=None,
+):
+    """
+    Ensures a tagged movie or TV show exists in Orac's static cache DB so tag-based
+    internal indexes can return it immediately even when tagged from Recommendations,
+    Search, or Discover. Returns True if present or hydrated, False otherwise.
+    """
+    try:
+        m_type = str(media_type or "").strip().lower()
+        tid = int(tmdb_id)
+    except (TypeError, ValueError):
+        return False
+
+    try:
+        if m_type == "movie":
+            if not movies_static_db_path:
+                return False
+            with db_connect(movies_static_db_path) as conn:
+                if conn.execute("SELECT 1 FROM movies WHERE tmdb_id = ? LIMIT 1", (tid,)).fetchone():
+                    return True
+            if not tmdb_handler or not movies_dynamic_db_path:
+                return False
+
+            movie_data = None
+            trakt_id = None
+            if trakt_handler:
+                try:
+                    resp = trakt_handler._get(f"/search/tmdb/{tid}?type=movie&extended=full")
+                    if resp and resp.status_code == 200 and resp.json():
+                        movie_data = resp.json()[0].get("movie")
+                        if movie_data:
+                            trakt_id = (movie_data.get("ids") or {}).get("trakt")
+                except Exception as e:
+                    log(f"[Orac] Trakt lookup failed while hydrating tagged movie {tid}: {e}", level=LOGDEBUG)
+            if not trakt_id:
+                trakt_id = -tid
+            if not movie_data:
+                movie_data = {"ids": {"trakt": trakt_id, "tmdb": tid}, "title": f"Movie {tid}"}
+
+            from resources.lib.trakt_list_sync import _add_movie_in_thread
+            ok = _add_movie_in_thread(movie_data, movies_static_db_path, movies_dynamic_db_path, tmdb_handler)
+            if ok:
+                log(f"[Orac] Hydrated tagged movie {tid} into static DB.", level=LOGINFO)
+                if tags_db_path and isinstance(trakt_id, int) and trakt_id > 0:
+                    try:
+                        with db_connect(tags_db_path) as tconn:
+                            tconn.execute(
+                                "UPDATE tag_items SET trakt_id = ? WHERE media_type = 'movie' AND tmdb_id = ? AND trakt_id IS NULL",
+                                (trakt_id, tid),
+                            )
+                            tconn.commit()
+                    except Exception:
+                        pass
+            return bool(ok)
+
+        if m_type in ("show", "tvshow"):
+            if not tvshows_static_db_path:
+                return False
+            with db_connect(tvshows_static_db_path) as conn:
+                if conn.execute("SELECT 1 FROM shows WHERE show_tmdb_id = ? LIMIT 1", (tid,)).fetchone():
+                    return True
+            if not tmdb_handler or not trakt_update_queue_path:
+                return False
+
+            show_data = None
+            trakt_id = None
+            if trakt_handler:
+                try:
+                    resp = trakt_handler._get(f"/search/tmdb/{tid}?type=show&extended=full")
+                    if resp and resp.status_code == 200 and resp.json():
+                        show_data = resp.json()[0].get("show")
+                        if show_data:
+                            trakt_id = (show_data.get("ids") or {}).get("trakt")
+                except Exception as e:
+                    log(f"[Orac] Trakt lookup failed while hydrating tagged show {tid}: {e}", level=LOGDEBUG)
+            if not trakt_id:
+                trakt_id = -tid
+            if not show_data:
+                show_data = {"ids": {"trakt": trakt_id, "tmdb": tid}, "title": f"Show {tid}"}
+
+            from resources.lib.trakt_list_sync import _add_show_in_thread
+            ok = _add_show_in_thread(show_data, tvshows_static_db_path, trakt_update_queue_path, trakt_handler, tmdb_handler)
+            if ok:
+                log(f"[Orac] Hydrated tagged TV show {tid} into static DB.", level=LOGINFO)
+                if tags_db_path and isinstance(trakt_id, int) and trakt_id > 0:
+                    try:
+                        with db_connect(tags_db_path) as tconn:
+                            tconn.execute(
+                                "UPDATE tag_items SET trakt_id = ? WHERE media_type IN ('show', 'tvshow') AND tmdb_id = ? AND trakt_id IS NULL",
+                                (trakt_id, tid),
+                            )
+                            tconn.commit()
+                    except Exception:
+                        pass
+            return bool(ok)
+    except Exception as e:
+        log(f"[Orac] Error hydrating tagged item {media_type}/{tmdb_id}: {e}", level=LOGERROR)
+    return False

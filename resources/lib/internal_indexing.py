@@ -144,6 +144,9 @@ def get_internal_index_contents(
     include_unaired=False,
     include_watchlists=False,
     next_ep_user=None,
+    trakt_handler=None,
+    tmdb_handler=None,
+    trakt_update_queue_path=None,
 ):
     """
     Query local media based on an internal index's filter parameters.
@@ -306,6 +309,40 @@ def get_internal_index_contents(
                             tag_tmdb_ids.add(item['tmdb_id'])
                 
                 log(f"[InternalIndexing] Filtering by tags: {with_tags} -> Found {len(tag_tmdb_ids)} items", level=LOGINFO)
+                if tag_tmdb_ids and tmdb_handler and media_type in ('movie', 'tvshow'):
+                    try:
+                        tag_id_list = sorted(tag_tmdb_ids)
+                        existing_ids = set()
+                        with db_connect(static_db, timeout=10.0) as check_conn:
+                            placeholders = ','.join(['?' for _ in tag_id_list])
+                            if media_type == 'movie':
+                                rows = check_conn.execute(
+                                    f"SELECT tmdb_id FROM movies WHERE tmdb_id IN ({placeholders})",
+                                    tag_id_list,
+                                ).fetchall()
+                            else:
+                                rows = check_conn.execute(
+                                    f"SELECT show_tmdb_id FROM shows WHERE show_tmdb_id IN ({placeholders})",
+                                    tag_id_list,
+                                ).fetchall()
+                            existing_ids = {r[0] for r in rows}
+                        missing_tag_ids = [tid for tid in tag_id_list if tid not in existing_ids]
+                        if missing_tag_ids:
+                            from resources.lib.tags_handler import ensure_tagged_item_in_static_db
+                            for missing_id in missing_tag_ids:
+                                ensure_tagged_item_in_static_db(
+                                    media_type,
+                                    missing_id,
+                                    movies_static_db_path=static_db if media_type == 'movie' else None,
+                                    movies_dynamic_db_path=dynamic_db if media_type == 'movie' else None,
+                                    tvshows_static_db_path=static_db if media_type == 'tvshow' else None,
+                                    trakt_update_queue_path=trakt_update_queue_path,
+                                    trakt_handler=trakt_handler,
+                                    tmdb_handler=tmdb_handler,
+                                    tags_db_path=tags_db_path,
+                                )
+                    except Exception as hyd_err:
+                        log(f"[InternalIndexing] Error hydrating missing tagged items: {hyd_err}", level=LOGERROR)
             except Exception as e:
                 log(f"[InternalIndexing] Error processing tag filter: {e}", level=LOGERROR)
                 

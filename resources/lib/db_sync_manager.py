@@ -88,7 +88,7 @@ async def cleanup_static_databases(movies_static_db_path, movies_dynamic_db_path
                     if row[1]:
                         active_movie_tmdb_ids.add(str(row[1]))
                 
-                cursor.execute("SELECT trakt_id, tmdb_id FROM tag_items WHERE media_type = 'show'")
+                cursor.execute("SELECT trakt_id, tmdb_id FROM tag_items WHERE media_type IN ('show', 'tvshow')")
                 for row in cursor.fetchall():
                     if row[0]:
                         active_show_trakt_ids.add(str(row[0]))
